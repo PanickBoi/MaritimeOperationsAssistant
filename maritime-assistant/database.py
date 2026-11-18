@@ -6,7 +6,6 @@ sit on pre-validated water-only sea lanes (see geo.py / scripts/generate_sea_lan
 """
 import json
 import os
-import random
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -30,7 +29,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS vessels (
     vessel_id TEXT PRIMARY KEY, name TEXT, region TEXT,
     lat REAL, lon REAL, speed_knots REAL, destination TEXT, last_updated TEXT,
-    lane_id TEXT, progress_nm REAL, direction INTEGER, heading REAL
+    lane_id TEXT, progress_nm REAL, direction INTEGER, heading REAL, s0 REAL
 );
 CREATE TABLE IF NOT EXISTS ports (
     name TEXT PRIMARY KEY, lat REAL, lon REAL, berth_status TEXT, avg_wait_h REAL
@@ -94,10 +93,11 @@ def _seed(c):
         prog = v["progress"] * lane["length_nm"]
         lat, lon, hdg = geo.position_at(v["lane_id"], prog)
         dest = lane["destination"] if v["direction"] > 0 else lane["origin"]
+        s0 = prog if v["direction"] > 0 else 2 * lane["length_nm"] - prog  # unfolded ping-pong coordinate
         c.execute(
-            "INSERT INTO vessels VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO vessels VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (v["vessel_id"], v["name"], v["region"], lat, lon, v["speed_knots"], dest, _now(),
-             v["lane_id"], prog, v["direction"], hdg),
+             v["lane_id"], prog, v["direction"], hdg, s0),
         )
     for p in data["ports"]:
         pos = geo.ports()[p["name"]]
@@ -117,7 +117,7 @@ def _seed(c):
             "INSERT INTO supplier_quotes (supplier,port,item,quantity,unit,unit_price_eur,delivery_date,vessel_id,status,source) VALUES (?,?,?,?,?,?,?,?,?,?)",
             (q["supplier"], q["port"], q["item"], q["quantity"], q["unit"], q["unit_price_eur"], q["delivery_date"], q["vessel_id"], q["status"], q["source"]),
         )
-    c.execute("INSERT OR REPLACE INTO meta VALUES ('last_tick', ?)", (str(time.time()),))
+    c.execute("INSERT OR REPLACE INTO meta VALUES ('clock', ?)", (json.dumps({"sim0": 0.0, "t0": time.time(), "speedup": 120, "running": 1}),))
     _seed_actions(c)
 
 
@@ -131,6 +131,7 @@ def get_table_data(table):
 
 def get_vessels():
     """Vessels enriched with voyage, progress and ETA."""
+    sync_positions()
     df = get_table_data("vessels")
     lanes = geo.lanes()
     rows = []
@@ -149,27 +150,53 @@ def get_vessels():
 
 
 # --------------------------------------------------------------------------- simulation
-def tick(speedup=120.0):
-    """Advance every vessel along its lane. Time-based, so several browser tabs stay consistent."""
+# Positions are a pure function of (vessel anchor s0, speed, simulation clock). The browser map evaluates the
+# same function in JavaScript, so ships move smoothly without the map ever being re-rendered by the server.
+def _clock(c):
+    return json.loads(c.execute("SELECT value FROM meta WHERE key='clock'").fetchone()[0])
+
+
+def _sim_elapsed(clk, now):
+    return clk["sim0"] + ((now - clk["t0"]) * clk["speedup"] if clk["running"] else 0.0)
+
+
+def get_clock():
     with _db() as c:
-        now = time.time()
-        last = float(c.execute("SELECT value FROM meta WHERE key='last_tick'").fetchone()[0])
-        dt = max(0.0, min(now - last, 30.0))
-        c.execute("INSERT OR REPLACE INTO meta VALUES ('last_tick', ?)", (str(now),))
+        return _clock(c)
+
+
+def set_clock(speedup=None, running=None, now=None):
+    """Change simulation speed / pause. Writes only on a real change, so the map HTML stays identical otherwise."""
+    with _db() as c:
+        clk = _clock(c)
+        new_speed = clk["speedup"] if speedup is None else speedup
+        new_run = clk["running"] if running is None else int(running)
+        if new_speed == clk["speedup"] and new_run == clk["running"]:
+            return
+        now = now or time.time()
+        c.execute("INSERT OR REPLACE INTO meta VALUES ('clock', ?)",
+                  (json.dumps({"sim0": _sim_elapsed(clk, now), "t0": now, "speedup": new_speed, "running": new_run}),))
+
+
+def _fold(s, length):
+    """Unfolded distance -> (progress along lane, direction). Ships turn around at each end."""
+    m = s % (2 * length)
+    return (m, 1) if m <= length else (2 * length - m, -1)
+
+
+def sync_positions(now=None):
+    """Write the current simulated position of every vessel to the database."""
+    now = now or time.time()
+    with _db() as c:
+        sim = _sim_elapsed(_clock(c), now)
         for v in c.execute("SELECT * FROM vessels").fetchall():
-            speed = round(max(10.0, min(22.0, v["speed_knots"] + random.uniform(-0.1, 0.1))), 1)
-            length = geo.lane_length_nm(v["lane_id"])
-            prog, direction = v["progress_nm"] + v["direction"] * speed * dt / 3600.0 * speedup, v["direction"]
-            if prog >= length:
-                prog, direction = length, -1
-            elif prog <= 0:
-                prog, direction = 0.0, 1
             lane = geo.lanes()[v["lane_id"]]
+            prog, direction = _fold(v["s0"] + v["speed_knots"] * sim / 3600.0, lane["length_nm"])
             lat, lon, hdg = geo.position_at(v["lane_id"], prog)
-            dest = lane["destination"] if direction > 0 else lane["origin"]
             c.execute(
-                "UPDATE vessels SET lat=?, lon=?, speed_knots=?, destination=?, last_updated=?, progress_nm=?, direction=?, heading=? WHERE vessel_id=?",
-                (round(lat, 5), round(lon, 5), speed, dest, _now(), prog, direction, hdg, v["vessel_id"]),
+                "UPDATE vessels SET lat=?, lon=?, destination=?, last_updated=?, progress_nm=?, direction=?, heading=? WHERE vessel_id=?",
+                (round(lat, 5), round(lon, 5), lane["destination"] if direction > 0 else lane["origin"], _now(),
+                 prog, direction, (hdg + (0 if direction > 0 else 180)) % 360, v["vessel_id"]),
             )
 
 
@@ -255,12 +282,17 @@ def approve_action(action_id):
             return "Action is no longer pending."
         p, msg = json.loads(a["payload"]), "Approved."
         if p["type"] == "route":
+            c.commit()
+            sync_positions()
             seg = c.execute("SELECT * FROM route_segments WHERE segment_id=?", (p["segment_id"],)).fetchone()
             v = c.execute("SELECT * FROM vessels WHERE vessel_id=?", (seg["vessel_id"],)).fetchone()
             prog = geo.nearest_progress(seg["lane_id"], v["lat"], v["lon"])
+            new_len = geo.lane_length_nm(seg["lane_id"])
+            target = prog if v["direction"] > 0 else 2 * new_len - prog
+            s0 = target - v["speed_knots"] * _sim_elapsed(_clock(c), time.time()) / 3600.0
             c.execute("UPDATE route_segments SET status='Superseded' WHERE vessel_id=? AND status='Active'", (seg["vessel_id"],))
             c.execute("UPDATE route_segments SET status='Active' WHERE segment_id=?", (seg["segment_id"],))
-            c.execute("UPDATE vessels SET lane_id=?, progress_nm=? WHERE vessel_id=?", (seg["lane_id"], prog, seg["vessel_id"]))
+            c.execute("UPDATE vessels SET lane_id=?, progress_nm=?, s0=? WHERE vessel_id=?", (seg["lane_id"], prog, s0, seg["vessel_id"]))
             msg = f"{seg['vessel_id']} re-routed via {seg['route_name']}. The map now shows the new lane."
         elif p["type"] == "maintenance":
             c.execute("UPDATE maintenance_alerts SET spare_part_ordered='Approved - order placed' WHERE alert_id=?", (p["alert_id"],))

@@ -2,7 +2,6 @@ streamlit==1.41.1
 pandas==2.2.3
 numpy>=2.0.0
 pyarrow>=17.0.0
-plotly==5.24.1
 requests==2.32.3
 pymupdf>=1.24.0
 websocket-client==1.8.0

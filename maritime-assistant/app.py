@@ -1,11 +1,11 @@
 import email
-import os
+import json
 from pathlib import Path
 
 import pandas as pd
-import plotly.graph_objects as go
 import pymupdf
 import streamlit as st
+import streamlit.components.v1 as components
 
 import ai
 import database as db
@@ -22,7 +22,7 @@ st.markdown(
       h1 {font-size: 1.7rem !important; letter-spacing: -0.01em;}
       [data-testid="stMetricValue"] {font-size: 1.5rem;}
       .stTabs [data-baseweb="tab"] {font-size: 1rem; padding: 0.4rem 1rem;}
-      .pill {display:inline-block; padding:2px 10px; border-radius:999px; font-size:0.8rem; background:#e6eef3; color:#10263a;}
+      .pill {display:inline-block; padding:2px 10px; border-radius:999px; font-size:0.8rem; background:rgba(128,128,128,0.22); color:inherit;}
     </style>
     """,
     unsafe_allow_html=True,
@@ -57,6 +57,8 @@ live_mode = st.sidebar.toggle("Live simulation", value=True, help="Moves the fle
 speedup = st.sidebar.select_slider("Simulation speed", options=[1, 30, 60, 120, 300], value=120, format_func=lambda x: f"{x}× real time")
 show_ais = st.sidebar.toggle("Show real AIS traffic", value=bool(feeds.ais_key()), disabled=not feeds.ais_key(),
                              help="Needs AISSTREAM_API_KEY (free at aisstream.io). See README.")
+
+refresh_ais = st.sidebar.button("Refresh AIS traffic") if show_ais else False
 
 st.sidebar.divider()
 st.sidebar.caption("Data sources")
@@ -95,49 +97,102 @@ if st.session_state.get("flash"):
 
 
 # ------------------------------------------------------------------ helpers
-def build_map(vessels, routes, ais):
-    fig = go.Figure()
-    shown = set()
+MAP_TEMPLATE = """<!doctype html><html><head><meta charset="utf-8">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css"/>
+<style>
+ html,body,#map{height:100%;margin:0;font-family:system-ui,-apple-system,Segoe UI,sans-serif}
+ .lbl{background:rgba(255,255,255,.85);border:0;box-shadow:none;font-weight:600;font-size:12px;color:#10263a;padding:1px 5px}
+ .port{background:transparent;border:0;box-shadow:none;font-size:11px;color:#10263a;font-weight:500}
+ .legend{background:rgba(255,255,255,.92);padding:6px 10px;border-radius:6px;font-size:12px;line-height:1.5;color:#10263a}
+ .sw{display:inline-block;width:18px;height:4px;margin-right:6px;vertical-align:middle}
+ .dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:4px;vertical-align:middle}
+</style></head><body><div id="map"></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
+<script>
+const D = __DATA__;
+const KEY = "fleet-map-view";
+let saved = null;
+try { saved = JSON.parse(sessionStorage.getItem(KEY)); } catch (e) {}
+const map = L.map("map", {scrollWheelZoom: true}).setView(saved ? saved.c : [38.0, 23.9], saved ? saved.z : 6);
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {maxZoom: 12, attribution: "&copy; OpenStreetMap contributors"}).addTo(map);
+map.on("moveend", () => { try { sessionStorage.setItem(KEY, JSON.stringify({c: [map.getCenter().lat, map.getCenter().lng], z: map.getZoom()})); } catch (e) {} });
+
+for (const [id, l] of Object.entries(D.lanes)) {
+  if (!l.kind) continue;
+  L.polyline(l.path, {color: l.kind === "recommended" ? "#2e9e6b" : "#0b6e8a", weight: 4, opacity: 0.85})
+    .bindTooltip(l.name + (l.kind === "recommended" ? " (recommended)" : ""), {sticky: true}).addTo(map);
+}
+for (const p of D.ports) {
+  L.circleMarker([p.lat, p.lon], {radius: 4, color: "#10263a", fillColor: "#10263a", fillOpacity: 1, weight: 1})
+    .bindTooltip(p.name, {permanent: true, direction: "bottom", className: "port", offset: [0, 4]}).addTo(map);
+}
+for (const a of D.ais) {
+  L.circleMarker([a.lat, a.lon], {radius: 3, color: "#7a8a99", fillOpacity: 0.8, weight: 1}).bindTooltip(a.name + " · " + a.sog.toFixed(1) + " kn").addTo(map);
+}
+
+function laneAt(lane, d) {
+  const l = D.lanes[lane], c = l.cum;
+  let i = 0; while (i < c.length - 2 && c[i + 1] < d) i++;
+  const t = (d - c[i]) / ((c[i + 1] - c[i]) || 1e-9);
+  return [l.path[i][0] + (l.path[i + 1][0] - l.path[i][0]) * t, l.path[i][1] + (l.path[i + 1][1] - l.path[i][1]) * t];
+}
+function simNow() {
+  const k = D.clock;
+  return k.running ? k.sim0 + (Date.now() / 1000 - k.t0) * k.speedup : k.sim0;
+}
+const markers = D.vessels.map(v => {
+  const m = L.circleMarker([0, 0], {radius: 9, color: "#ffffff", weight: 2, fillColor: v.color, fillOpacity: 1})
+    .bindTooltip(v.name, {permanent: true, direction: "right", offset: [10, 0], className: "lbl"}).bindPopup("").addTo(map);
+  return {v, m};
+});
+function update() {
+  const sim = simNow();
+  for (const {v, m} of markers) {
+    const L2 = D.lanes[v.lane].cum[D.lanes[v.lane].cum.length - 1];
+    const s = v.s0 + v.speed * sim / 3600, mod = ((s % (2 * L2)) + 2 * L2) % (2 * L2);
+    const dir = mod <= L2 ? 1 : -1, prog = dir > 0 ? mod : 2 * L2 - mod;
+    m.setLatLng(laneAt(v.lane, prog));
+    const lane = D.lanes[v.lane], to = dir > 0 ? lane.destination : lane.origin, from = dir > 0 ? lane.origin : lane.destination;
+    const rem = dir > 0 ? L2 - prog : prog;
+    m.setPopupContent("<b>" + v.name + "</b> (" + v.id + ")<br>" + from + " → " + to + "<br>" + v.speed.toFixed(1) + " kn · ETA " + (rem / v.speed).toFixed(1) + " h");
+  }
+}
+update(); setInterval(update, 250);
+
+const lg = L.control({position: "bottomleft"});
+lg.onAdd = () => { const d = L.DomUtil.create("div", "legend");
+  d.innerHTML = '<span class="sw" style="background:#0b6e8a"></span>Current route<br><span class="sw" style="background:#2e9e6b"></span>Recommended alternative<br>' +
+   '<span class="dot" style="background:#2e9e6b"></span>A/B <span class="dot" style="background:#e0a100"></span>C <span class="dot" style="background:#d6453d"></span>D/E (CII)';
+  return d; };
+lg.addTo(map);
+</script></body></html>"""
+
+
+def build_map_html(vessels, routes, ais):
+    """Self-contained map. Its HTML only changes on a re-route, a speed/pause change or an AIS refresh,
+    so the browser keeps the user's pan and zoom. Ship motion is animated client-side."""
+    kinds = {}
     for r in routes.itertuples():
-        if r.status == "Superseded" or r.lane_id in shown:
-            continue
-        shown.add(r.lane_id)
-        path = geo.lanes()[r.lane_id]["path"]
-        rec = r.status.startswith("Recommended")
-        fig.add_trace(go.Scattermapbox(
-            lat=[p[0] for p in path], lon=[p[1] for p in path], mode="lines",
-            line=dict(width=4 if rec else 3, color="#2e9e6b" if rec else "#0b6e8a"),
-            name=f"{r.vessel_id} {'recommended' if rec else 'route'}: {r.route}",
-            hovertemplate=f"{r.route}<br>{r.distance_nm:.0f} nm · {r.voyage_fuel_t} t fuel<extra></extra>",
-            opacity=0.85,
-        ))
-    p = db.get_table_data("ports")
-    fig.add_trace(go.Scattermapbox(
-        lat=p.lat, lon=p.lon, mode="markers+text", text=p.name, textposition="bottom center",
-        marker=dict(size=9, color="#10263a"), name="Ports", hoverinfo="skip", textfont=dict(size=11, color="#10263a"),
-    ))
-    if ais:
-        fig.add_trace(go.Scattermapbox(
-            lat=[a["lat"] for a in ais], lon=[a["lon"] for a in ais], mode="markers",
-            marker=dict(size=5, color="#7a8a99"), name=f"Live AIS traffic ({len(ais)})",
-            text=[f"{a['name']} · {a['sog']:.1f} kn" for a in ais], hoverinfo="text",
-        ))
+        if r.status == "Active":
+            kinds[r.lane_id] = "active"
+        elif r.status.startswith("Recommended"):
+            kinds.setdefault(r.lane_id, "recommended")
     cii = routes[routes.status == "Active"].set_index("vessel_id").cii.str[0].to_dict()
-    fig.add_trace(go.Scattermapbox(
-        lat=vessels.lat, lon=vessels.lon, mode="markers+text", text=vessels["name"], textposition="top right",
-        textfont=dict(size=12, color="#10263a"),
-        marker=dict(size=15, color=[RISK_COLOR.get(cii.get(v), "#0b6e8a") for v in vessels.vessel_id]),
-        name="Fleet (colour = CII rating)",
-        customdata=vessels[["vessel_id", "voyage", "speed_knots", "eta_h"]].values,
-        hovertemplate="<b>%{text}</b> (%{customdata[0]})<br>%{customdata[1]}<br>%{customdata[2]} kn · ETA %{customdata[3]} h<extra></extra>",
-    ))
-    fig.update_layout(
-        mapbox=dict(style="open-street-map", center=dict(lat=38.0, lon=23.6), zoom=5.5),
-        margin=dict(l=0, r=0, t=0, b=0), height=540,
-        legend=dict(x=0.01, y=0.99, bgcolor="rgba(255,255,255,0.85)", font=dict(size=11)),
-        uirevision="fleet-map",  # keeps the user's pan/zoom across the 5-second refreshes
-    )
-    return fig
+    needed = set(kinds) | set(vessels.lane_id)
+    p = db.get_table_data("ports")
+    data = {
+        "clock": db.get_clock(),
+        "ports": [{"name": r.name, "lat": r.lat, "lon": r.lon} for r in p.itertuples()],
+        "lanes": {
+            lid: {"path": [[round(a, 4), round(b, 4)] for a, b in lane["path"]], "cum": [round(x, 3) for x in lane["cum"]],
+                  "origin": lane["origin"], "destination": lane["destination"], "name": lane["name"], "kind": kinds.get(lid)}
+            for lid, lane in geo.lanes().items() if lid in needed
+        },
+        "vessels": [{"id": v.vessel_id, "name": v["name"], "lane": v.lane_id, "s0": round(float(v.s0), 4), "speed": float(v.speed_knots),
+                     "color": RISK_COLOR.get(cii.get(v.vessel_id), "#0b6e8a")} for _, v in vessels.iterrows()],
+        "ais": ais,
+    }
+    return MAP_TEMPLATE.replace("__DATA__", json.dumps(data, sort_keys=True))
 
 
 def action_card(a, key_prefix):
@@ -175,20 +230,24 @@ tab_fleet, tab_ask, tab_inbox, tab_approve, tab_data = st.tabs(
 
 # ------------------------------------------------------------------ FLEET
 with tab_fleet:
-    @st.fragment(run_every=5 if live_mode else None)
-    def live_fleet():
-        if live_mode:
-            db.tick(speedup)
-        vessels, routes = db.get_vessels(), db.route_options()
-        waves = current_waves()
-        ais = get_ais_feed().snapshot() if (show_ais and get_ais_feed()) else []
+    db.set_clock(speedup=speedup, running=live_mode)
+    vessels0, routes0 = db.get_vessels(), db.route_options()
+    ais = []
+    if show_ais and get_ais_feed():
+        if refresh_ais or "ais_snap" not in st.session_state:
+            st.session_state["ais_snap"] = [{"name": a["name"], "lat": round(a["lat"], 3), "lon": round(a["lon"], 3), "sog": a["sog"]}
+                                            for a in get_ais_feed().snapshot()]
+        ais = st.session_state["ais_snap"]
 
-        left, right = st.columns([2.1, 1.2])
-        with left:
-            st.plotly_chart(build_map(vessels, routes, ais), use_container_width=True, key="fleet_map",
-                            config={"scrollZoom": True, "displaylogo": False, "modeBarButtonsToRemove": ["select2d", "lasso2d"]})
-            st.caption("Vessels move only along validated sea lanes. Green = AI-recommended alternative. Drag and scroll to explore; the view stays put.")
-        with right:
+    left, right = st.columns([2.1, 1.2])
+    with left:
+        components.html(build_map_html(vessels0, routes0, ais), height=540)
+        st.caption("Vessels move only along validated sea lanes. The map is not redrawn by the refresh, so your pan and zoom stay put.")
+    with right:
+        @st.fragment(run_every=5 if live_mode else None)
+        def status_table():
+            vessels = db.get_vessels()
+            waves = current_waves()
             st.subheader("Fleet status")
             t = vessels.assign(waves=vessels.vessel_id.map(waves))[["name", "voyage", "speed_knots", "progress_pct", "eta_h", "waves"]]
             st.dataframe(
@@ -201,13 +260,12 @@ with tab_fleet:
                     "waves": st.column_config.NumberColumn("Waves", format="%.1f m", help="Live, Open-Meteo Marine API"),
                 },
             )
-            if ais:
-                st.caption(f"{len(ais)} real vessels currently visible from AIS.")
-            elif show_ais:
-                feed = get_ais_feed()
-                st.caption("Waiting for AIS data…" + (f" ({feed.error})" if feed and feed.error else ""))
 
-    live_fleet()
+        status_table()
+        if show_ais:
+            feed = get_ais_feed()
+            st.caption(f"AIS snapshot: {len(ais)} real vessels. Use 'Refresh AIS traffic' in the sidebar to update." if ais
+                       else "No AIS data yet. Wait a minute, then press 'Refresh AIS traffic'." + (f" ({feed.error})" if feed and feed.error else ""))
 
     st.subheader("Route options")
     ro = db.route_options()

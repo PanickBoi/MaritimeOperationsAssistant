@@ -1,6 +1,7 @@
 """Unit tests. Run:  python -m pytest -q   (pip install pytest; global-land-mask is optional)"""
 import os
 import tempfile
+import time
 
 os.environ["MARITIME_DB"] = os.path.join(tempfile.mkdtemp(), "test.db")
 os.environ["LLM_PROVIDER"] = "offline"
@@ -28,8 +29,9 @@ def test_lanes_never_cross_land():
 
 
 def test_vessels_stay_on_their_lane_while_simulating():
-    for _ in range(40):
-        db.tick(speedup=5000)
+    db.set_clock(speedup=5000, running=True)
+    for k in range(1, 40):
+        db.sync_positions(now=time.time() + k * 600)
     for v in db.get_vessels().itertuples():
         lat, lon, _ = geo.position_at(v.lane_id, v.progress_nm)
         assert abs(lat - v.lat) < 1e-3 and abs(lon - v.lon) < 1e-3

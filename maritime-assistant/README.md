@@ -83,7 +83,7 @@ Keys are read from environment variables only. `.env` is git-ignored and never b
 ```mermaid
 flowchart LR
   subgraph UI[Streamlit UI]
-    F[Fleet map] --- A[Ask] --- I[Inbox] --- P[Approvals]
+    F[Fleet map, Leaflet] --- A[Ask] --- I[Inbox] --- P[Approvals]
   end
   I -->|text| X[Extraction]
   A -->|question| R[Fact retrieval]
@@ -140,7 +140,8 @@ python -m tests.eval_extraction
 - The managed fleet is simulated. Real AIS data is shown only as an optional overlay, because a public feed cannot represent a company's own vessels.
 - Sea lanes are simplified A* routes, not navigational charts. They are for demonstration and are not for navigation.
 - The fuel burn rates, CII ratings, wear levels and prices are demo values.
-- The AIS overlay needs a free key and AISStream is a beta service with no uptime guarantee.
+- The map loads Leaflet and OpenStreetMap tiles from the internet, so the map needs a connection. The map animates ships in the browser and is not redrawn by the 5-second refresh, which is what keeps your pan and zoom in place.
+- The AIS overlay is a snapshot (press *Refresh AIS traffic* in the sidebar to update it) and needs a free key and AISStream is a beta service with no uptime guarantee.
 
 ## Project layout
 
