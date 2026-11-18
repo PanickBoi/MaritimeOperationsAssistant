@@ -1,0 +1,332 @@
+"""SQLite data model + business logic for the Smart Maritime Operations Assistant.
+
+Tables: vessels, ports, route_segments, maintenance_alerts, supplier_quotes, actions, meta.
+Vessel positions are *derived* from (lane_id, progress_nm), so simulated ships can only ever
+sit on pre-validated water-only sea lanes (see geo.py / scripts/generate_sea_lanes.py).
+"""
+import json
+import os
+import random
+import sqlite3
+import time
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+
+import pandas as pd
+
+import geo
+
+DB_PATH = os.environ.get("MARITIME_DB", "maritime_routes.db")
+SEED_FILE = Path(__file__).parent / "mock_data.json"
+
+# Business-value assumptions (synthetic demo values, documented in the README)
+FUEL_PRICE_EUR_PER_T = 600.0
+CO2_T_PER_T_FUEL = 3.151  # IMO emission factor for VLSFO
+
+TABLES = {"vessels", "ports", "route_segments", "maintenance_alerts", "supplier_quotes", "actions"}
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS vessels (
+    vessel_id TEXT PRIMARY KEY, name TEXT, region TEXT,
+    lat REAL, lon REAL, speed_knots REAL, destination TEXT, last_updated TEXT,
+    lane_id TEXT, progress_nm REAL, direction INTEGER, heading REAL
+);
+CREATE TABLE IF NOT EXISTS ports (
+    name TEXT PRIMARY KEY, lat REAL, lon REAL, berth_status TEXT, avg_wait_h REAL
+);
+CREATE TABLE IF NOT EXISTS route_segments (
+    segment_id INTEGER PRIMARY KEY AUTOINCREMENT, vessel_id TEXT, lane_id TEXT, route_name TEXT,
+    weather_forecast TEXT, fuel_consumption_tons_day REAL, emissions_rating TEXT, status TEXT
+);
+CREATE TABLE IF NOT EXISTS maintenance_alerts (
+    alert_id INTEGER PRIMARY KEY AUTOINCREMENT, vessel_id TEXT, equipment_name TEXT,
+    health_status TEXT, recommended_action TEXT, spare_part_ordered TEXT, source TEXT DEFAULT 'seed'
+);
+CREATE TABLE IF NOT EXISTS supplier_quotes (
+    quote_id INTEGER PRIMARY KEY AUTOINCREMENT, supplier TEXT, port TEXT, item TEXT,
+    quantity REAL, unit TEXT, unit_price_eur REAL, delivery_date TEXT, vessel_id TEXT,
+    status TEXT, source TEXT
+);
+CREATE TABLE IF NOT EXISTS actions (
+    action_id INTEGER PRIMARY KEY AUTOINCREMENT, vessel_id TEXT, category TEXT, title TEXT,
+    rationale TEXT, est_saving_eur REAL, status TEXT DEFAULT 'Pending', payload TEXT,
+    created_at TEXT, decided_at TEXT
+);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+"""
+
+
+@contextmanager
+def _db():
+    conn = sqlite3.connect(DB_PATH, timeout=15)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _now():
+    return datetime.now().strftime("%H:%M:%S")
+
+
+# --------------------------------------------------------------------------- setup
+def init_db():
+    with _db() as c:
+        c.executescript(SCHEMA)
+        if c.execute("SELECT COUNT(*) FROM vessels").fetchone()[0] == 0:
+            _seed(c)
+
+
+def reset_demo():
+    with _db() as c:
+        for t in TABLES | {"meta"}:
+            c.execute(f"DROP TABLE IF EXISTS {t}")
+    init_db()
+
+
+def _seed(c):
+    data = json.loads(SEED_FILE.read_text(encoding="utf-8"))
+    for v in data["vessels"]:
+        lane = geo.lanes()[v["lane_id"]]
+        prog = v["progress"] * lane["length_nm"]
+        lat, lon, hdg = geo.position_at(v["lane_id"], prog)
+        dest = lane["destination"] if v["direction"] > 0 else lane["origin"]
+        c.execute(
+            "INSERT INTO vessels VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (v["vessel_id"], v["name"], v["region"], lat, lon, v["speed_knots"], dest, _now(),
+             v["lane_id"], prog, v["direction"], hdg),
+        )
+    for p in data["ports"]:
+        pos = geo.ports()[p["name"]]
+        c.execute("INSERT INTO ports VALUES (?,?,?,?,?)", (p["name"], pos["lat"], pos["lon"], p["berth_status"], p["avg_wait_h"]))
+    for r in data["routes"]:
+        c.execute(
+            "INSERT INTO route_segments (vessel_id,lane_id,route_name,weather_forecast,fuel_consumption_tons_day,emissions_rating,status) VALUES (?,?,?,?,?,?,?)",
+            (r["vessel_id"], r["lane_id"], r["route_name"], r["weather_forecast"], r["fuel_consumption_tons_day"], r["emissions_rating"], r["status"]),
+        )
+    for m in data["maintenance"]:
+        c.execute(
+            "INSERT INTO maintenance_alerts (vessel_id,equipment_name,health_status,recommended_action,spare_part_ordered) VALUES (?,?,?,?,?)",
+            (m["vessel_id"], m["equipment_name"], m["health_status"], m["recommended_action"], m["spare_part_ordered"]),
+        )
+    for q in data["quotes"]:
+        c.execute(
+            "INSERT INTO supplier_quotes (supplier,port,item,quantity,unit,unit_price_eur,delivery_date,vessel_id,status,source) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (q["supplier"], q["port"], q["item"], q["quantity"], q["unit"], q["unit_price_eur"], q["delivery_date"], q["vessel_id"], q["status"], q["source"]),
+        )
+    c.execute("INSERT OR REPLACE INTO meta VALUES ('last_tick', ?)", (str(time.time()),))
+    _seed_actions(c)
+
+
+# --------------------------------------------------------------------------- reads
+def get_table_data(table):
+    if table not in TABLES:
+        raise ValueError(f"Unknown table {table}")
+    with _db() as c:
+        return pd.read_sql(f"SELECT * FROM {table}", c)
+
+
+def get_vessels():
+    """Vessels enriched with voyage, progress and ETA."""
+    df = get_table_data("vessels")
+    lanes = geo.lanes()
+    rows = []
+    for _, v in df.iterrows():
+        lane = lanes[v.lane_id]
+        remaining = (lane["length_nm"] - v.progress_nm) if v.direction > 0 else v.progress_nm
+        origin, dest = (lane["origin"], lane["destination"]) if v.direction > 0 else (lane["destination"], lane["origin"])
+        rows.append({
+            **v.to_dict(),
+            "voyage": f"{origin} → {dest}",
+            "progress_pct": round(100 * (1 - remaining / lane["length_nm"]), 0),
+            "eta_h": round(remaining / max(v.speed_knots, 1), 1),
+            "remaining_nm": round(remaining, 0),
+        })
+    return pd.DataFrame(rows)
+
+
+# --------------------------------------------------------------------------- simulation
+def tick(speedup=120.0):
+    """Advance every vessel along its lane. Time-based, so several browser tabs stay consistent."""
+    with _db() as c:
+        now = time.time()
+        last = float(c.execute("SELECT value FROM meta WHERE key='last_tick'").fetchone()[0])
+        dt = max(0.0, min(now - last, 30.0))
+        c.execute("INSERT OR REPLACE INTO meta VALUES ('last_tick', ?)", (str(now),))
+        for v in c.execute("SELECT * FROM vessels").fetchall():
+            speed = round(max(10.0, min(22.0, v["speed_knots"] + random.uniform(-0.1, 0.1))), 1)
+            length = geo.lane_length_nm(v["lane_id"])
+            prog, direction = v["progress_nm"] + v["direction"] * speed * dt / 3600.0 * speedup, v["direction"]
+            if prog >= length:
+                prog, direction = length, -1
+            elif prog <= 0:
+                prog, direction = 0.0, 1
+            lane = geo.lanes()[v["lane_id"]]
+            lat, lon, hdg = geo.position_at(v["lane_id"], prog)
+            dest = lane["destination"] if direction > 0 else lane["origin"]
+            c.execute(
+                "UPDATE vessels SET lat=?, lon=?, speed_knots=?, destination=?, last_updated=?, progress_nm=?, direction=?, heading=? WHERE vessel_id=?",
+                (round(lat, 5), round(lon, 5), speed, dest, _now(), prog, direction, hdg, v["vessel_id"]),
+            )
+
+
+# --------------------------------------------------------------------------- route economics
+def route_options():
+    """Every route option with distance, voyage fuel, CO2 and cost, computed from lane geometry."""
+    with _db() as c:
+        routes = c.execute(
+            "SELECT r.*, v.name AS vessel_name, v.speed_knots FROM route_segments r JOIN vessels v USING(vessel_id)"
+        ).fetchall()
+    rows = []
+    for r in routes:
+        dist = geo.lane_length_nm(r["lane_id"])
+        hours = dist / r["speed_knots"]
+        fuel = hours / 24 * r["fuel_consumption_tons_day"]
+        rows.append({
+            "segment_id": r["segment_id"], "vessel_id": r["vessel_id"], "vessel": r["vessel_name"],
+            "route": r["route_name"], "lane_id": r["lane_id"], "status": r["status"],
+            "weather": r["weather_forecast"], "cii": r["emissions_rating"],
+            "distance_nm": round(dist, 0), "hours": round(hours, 1),
+            "burn_t_day": r["fuel_consumption_tons_day"], "voyage_fuel_t": round(fuel, 1),
+            "voyage_co2_t": round(fuel * CO2_T_PER_T_FUEL, 1),
+            "voyage_cost_eur": round(fuel * FUEL_PRICE_EUR_PER_T, 0),
+        })
+    return pd.DataFrame(rows)
+
+
+def route_saving(vessel_id):
+    """Compare the active route with the AI-recommended alternative for one vessel (or None)."""
+    df = route_options()
+    df = df[df.vessel_id == vessel_id]
+    active, alt = df[df.status == "Active"], df[df.status.str.startswith("Recommended")]
+    if active.empty or alt.empty:
+        return None
+    a, b = active.iloc[0], alt.iloc[0]
+    fuel = a.voyage_fuel_t - b.voyage_fuel_t
+    return {
+        "vessel_id": vessel_id, "active": a.route, "alternative": b.route, "segment_id": int(b.segment_id),
+        "fuel_saved_t": round(fuel, 1), "fuel_saved_pct": round(100 * fuel / a.voyage_fuel_t, 0),
+        "co2_saved_t": round(fuel * CO2_T_PER_T_FUEL, 1), "eur_saved": round(fuel * FUEL_PRICE_EUR_PER_T, 0),
+        "extra_nm": round(b.distance_nm - a.distance_nm, 0), "extra_h": round(b.hours - a.hours, 1),
+        "cii_from": a.cii, "cii_to": b.cii, "weather_active": a.weather, "weather_alt": b.weather,
+    }
+
+
+# --------------------------------------------------------------------------- actions (human approval queue)
+def create_action(c, vessel_id, category, title, rationale, est_saving, payload):
+    c.execute(
+        "INSERT INTO actions (vessel_id,category,title,rationale,est_saving_eur,status,payload,created_at) VALUES (?,?,?,?,?,'Pending',?,?)",
+        (vessel_id, category, title, rationale, est_saving, json.dumps(payload), datetime.now().strftime("%Y-%m-%d %H:%M")),
+    )
+
+
+def _seed_actions(c):
+    c.commit()
+    for vid in [r[0] for r in c.execute("SELECT DISTINCT vessel_id FROM route_segments").fetchall()]:
+        s = route_saving(vid)
+        if s:
+            create_action(
+                c, vid, "Route", f"Switch {vid} to {s['alternative']}",
+                f"Avoids {s['weather_active'].lower()}; saves {s['fuel_saved_t']} t fuel ({int(s['fuel_saved_pct'])}%) and "
+                f"{s['co2_saved_t']} t CO2 per voyage for +{int(s['extra_nm'])} nm. CII {s['cii_from'][0]} → {s['cii_to'][0]}.",
+                s["eur_saved"], {"type": "route", "segment_id": s["segment_id"]},
+            )
+    for a in c.execute("SELECT * FROM maintenance_alerts WHERE spare_part_ordered='Pending Approval'").fetchall():
+        create_action(
+            c, a["vessel_id"], "Maintenance", f"Order spare part: {a['equipment_name']} ({a['vessel_id']})",
+            f"{a['health_status']}. {a['recommended_action']}.", None, {"type": "maintenance", "alert_id": a["alert_id"]},
+        )
+
+
+def list_actions(status=None):
+    with _db() as c:
+        q = "SELECT * FROM actions" + (" WHERE status=?" if status else "") + " ORDER BY action_id DESC"
+        return pd.read_sql(q, c, params=(status,) if status else None)
+
+
+def approve_action(action_id):
+    """Execute an approved action against the data model. Returns a human-readable result."""
+    with _db() as c:
+        a = c.execute("SELECT * FROM actions WHERE action_id=? AND status='Pending'", (action_id,)).fetchone()
+        if not a:
+            return "Action is no longer pending."
+        p, msg = json.loads(a["payload"]), "Approved."
+        if p["type"] == "route":
+            seg = c.execute("SELECT * FROM route_segments WHERE segment_id=?", (p["segment_id"],)).fetchone()
+            v = c.execute("SELECT * FROM vessels WHERE vessel_id=?", (seg["vessel_id"],)).fetchone()
+            prog = geo.nearest_progress(seg["lane_id"], v["lat"], v["lon"])
+            c.execute("UPDATE route_segments SET status='Superseded' WHERE vessel_id=? AND status='Active'", (seg["vessel_id"],))
+            c.execute("UPDATE route_segments SET status='Active' WHERE segment_id=?", (seg["segment_id"],))
+            c.execute("UPDATE vessels SET lane_id=?, progress_nm=? WHERE vessel_id=?", (seg["lane_id"], prog, seg["vessel_id"]))
+            msg = f"{seg['vessel_id']} re-routed via {seg['route_name']}. The map now shows the new lane."
+        elif p["type"] == "maintenance":
+            c.execute("UPDATE maintenance_alerts SET spare_part_ordered='Approved - order placed' WHERE alert_id=?", (p["alert_id"],))
+            msg = "Spare-part order approved and logged."
+        elif p["type"] == "quote":
+            q = c.execute("SELECT * FROM supplier_quotes WHERE quote_id=?", (p["quote_id"],)).fetchone()
+            c.execute("UPDATE supplier_quotes SET status='Approved' WHERE quote_id=?", (q["quote_id"],))
+            c.execute(
+                "UPDATE maintenance_alerts SET spare_part_ordered=? WHERE vessel_id=? AND spare_part_ordered='Pending Approval'",
+                (f"Ordered - {q['supplier']}", q["vessel_id"]),
+            )
+            c.execute(
+                "UPDATE actions SET status='Resolved', decided_at=? WHERE vessel_id=? AND category='Maintenance' AND status='Pending'",
+                (datetime.now().strftime("%Y-%m-%d %H:%M"), q["vessel_id"]),
+            )
+            total = (q["quantity"] or 0) * (q["unit_price_eur"] or 0)
+            msg = (f"Purchase order drafted: {q['quantity']:g} {q['unit']} {q['item']} from {q['supplier']} for "
+                   f"{q['port']} on {q['delivery_date']} - total EUR {total:,.0f}. Linked maintenance alert marked as ordered.")
+        c.execute("UPDATE actions SET status='Approved', decided_at=? WHERE action_id=?", (datetime.now().strftime("%Y-%m-%d %H:%M"), action_id))
+        return msg
+
+
+def reject_action(action_id):
+    with _db() as c:
+        c.execute("UPDATE actions SET status='Rejected', decided_at=? WHERE action_id=? AND status='Pending'",
+                  (datetime.now().strftime("%Y-%m-%d %H:%M"), action_id))
+
+
+# --------------------------------------------------------------------------- writes from document extraction
+def add_quote(rec):
+    """Store an extracted supplier quote and queue it for approval. Returns quote_id."""
+    with _db() as c:
+        cur = c.execute(
+            "INSERT INTO supplier_quotes (supplier,port,item,quantity,unit,unit_price_eur,delivery_date,vessel_id,status,source) VALUES (?,?,?,?,?,?,?,?,'Pending Approval','email')",
+            (rec["supplier"], rec["port"], rec["item"], rec["quantity"], rec.get("unit") or "pcs", rec["unit_price_eur"], rec["delivery_date"], rec["vessel_id"]),
+        )
+        qid = cur.lastrowid
+        total = (rec["quantity"] or 0) * (rec["unit_price_eur"] or 0)
+        rationale = f"{rec['quantity']:g} x {rec['item']} at EUR {rec['unit_price_eur']:,.2f} = EUR {total:,.0f}, delivery to {rec['port']} on {rec['delivery_date']}."
+        alert = c.execute("SELECT * FROM maintenance_alerts WHERE vessel_id=? AND spare_part_ordered='Pending Approval'", (rec["vessel_id"],)).fetchone()
+        if alert:
+            rationale += f" Covers open alert: {alert['equipment_name']} ({alert['health_status']})."
+        create_action(c, rec["vessel_id"], "Supply", f"Approve quote: {rec['supplier']} - {rec['item']} ({rec['port']})", rationale, None,
+                      {"type": "quote", "quote_id": qid})
+        return qid
+
+
+def add_maintenance_alert(rec):
+    with _db() as c:
+        cur = c.execute(
+            "INSERT INTO maintenance_alerts (vessel_id,equipment_name,health_status,recommended_action,spare_part_ordered,source) VALUES (?,?,?,?,?,'document')",
+            (rec["vessel_id"], rec["equipment"], rec["status"], rec["action"], "Pending Approval"),
+        )
+        create_action(c, rec["vessel_id"], "Maintenance", f"Review incident: {rec['equipment']} ({rec['vessel_id']})",
+                      f"{rec['status']}. {rec['action']}.", None, {"type": "maintenance", "alert_id": cur.lastrowid})
+        return cur.lastrowid
+
+
+# --------------------------------------------------------------------------- KPIs
+def fleet_kpis():
+    ro = route_options()
+    active = ro[ro.status == "Active"]
+    pending = list_actions("Pending")
+    return {
+        "vessels": len(get_table_data("vessels")),
+        "burn_t_day": round(float(active.burn_t_day.sum()), 1),
+        "pending": len(pending),
+        "pending_saving_eur": float(pending.est_saving_eur.fillna(0).sum()) if len(pending) else 0.0,
+    }

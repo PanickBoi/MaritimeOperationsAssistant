@@ -1,0 +1,5 @@
+{
+  "quote_email_turbocharger_gasket.txt": {"type": "quote", "gold": {"supplier": "Kritika Marine Parts", "vessel_id": "GR-001", "port": "Heraklion", "item": "turbocharger gasket kit", "quantity": 2, "unit_price_eur": 1850.0, "delivery_date": "2026-11-21"}},
+  "quote_email_bunkers_piraeus.txt":     {"type": "quote", "gold": {"supplier": "Hellenic Bunker Services", "vessel_id": "GR-002", "port": "Piraeus", "item": "VLSFO", "quantity": 150, "unit_price_eur": 605.5, "delivery_date": "2026-11-22"}},
+  "incident_report_gr002.txt":           {"type": "incident", "gold": {"vessel_id": "GR-002", "equipment": "Main Turbine"}}
+}

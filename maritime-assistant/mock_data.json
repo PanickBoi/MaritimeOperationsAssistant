@@ -1,0 +1,34 @@
+{
+  "_comment": "Synthetic demo data. Vessel names and suppliers are fictional. Positions are derived from lane + progress.",
+  "vessels": [
+    {"vessel_id": "GR-001", "name": "Atalanta Spirit",      "region": "Saronic Gulf - Cretan Sea", "speed_knots": 18.5, "lane_id": "PIR-HER", "progress": 0.25, "direction": 1},
+    {"vessel_id": "GR-002", "name": "Aegean Odyssey",       "region": "Cyclades",                  "speed_knots": 16.2, "lane_id": "PIR-MYK", "progress": 0.60, "direction": -1},
+    {"vessel_id": "GR-003", "name": "Ionian Star",          "region": "Ionian Sea",                "speed_knots": 19.0, "lane_id": "PAT-CFU", "progress": 0.35, "direction": 1},
+    {"vessel_id": "GR-004", "name": "Thessaloniki Express", "region": "Thermaic Gulf - Pagasetic", "speed_knots": 14.8, "lane_id": "THE-VOL", "progress": 0.50, "direction": 1}
+  ],
+  "routes": [
+    {"vessel_id": "GR-001", "lane_id": "PIR-HER",     "route_name": "Direct Aegean Corridor",          "weather_forecast": "Force 7 Meltemi winds / rough sea", "fuel_consumption_tons_day": 45.2, "emissions_rating": "D (High CO2)",   "status": "Active"},
+    {"vessel_id": "GR-001", "lane_id": "PIR-HER-LEE", "route_name": "Western Cyclades Leeward Bypass", "weather_forecast": "Force 3 / calm, protected",         "fuel_consumption_tons_day": 31.8, "emissions_rating": "B (Optimized)",  "status": "Recommended by AI"},
+    {"vessel_id": "GR-002", "lane_id": "PIR-MYK",     "route_name": "Central Cyclades Direct",         "weather_forecast": "Moderate swell (1.8 m)",            "fuel_consumption_tons_day": 38.0, "emissions_rating": "C (Moderate)",   "status": "Active"},
+    {"vessel_id": "GR-003", "lane_id": "PAT-CFU",     "route_name": "Ionian Coastal Corridor",         "weather_forecast": "Force 3 / slight sea",              "fuel_consumption_tons_day": 33.5, "emissions_rating": "B (Efficient)",  "status": "Active"},
+    {"vessel_id": "GR-004", "lane_id": "THE-VOL",     "route_name": "Thermaic-Pagasetic Corridor",     "weather_forecast": "Force 2 / calm",                    "fuel_consumption_tons_day": 21.0, "emissions_rating": "A (Excellent)",  "status": "Active"}
+  ],
+  "maintenance": [
+    {"vessel_id": "GR-001", "equipment_name": "Main Engine Turbocharger", "health_status": "Warning (82% wear)", "recommended_action": "Reduce speed to 14 knots and order a replacement gasket for the Heraklion port call", "spare_part_ordered": "Pending Approval"},
+    {"vessel_id": "GR-002", "equipment_name": "Auxiliary Fuel Pump #2",   "health_status": "Caution (71% wear)", "recommended_action": "Inspect pressure valve on Piraeus arrival", "spare_part_ordered": "Scheduled"},
+    {"vessel_id": "GR-004", "equipment_name": "Bow Thruster Hydraulic Seal", "health_status": "Normal (34% wear)", "recommended_action": "Routine inspection at next scheduled call", "spare_part_ordered": "Not required"}
+  ],
+  "ports": [
+    {"name": "Piraeus",      "berth_status": "Congested", "avg_wait_h": 4.0},
+    {"name": "Heraklion",    "berth_status": "Available", "avg_wait_h": 0.5},
+    {"name": "Mykonos",      "berth_status": "Available", "avg_wait_h": 1.0},
+    {"name": "Patras",       "berth_status": "Available", "avg_wait_h": 0.5},
+    {"name": "Corfu",        "berth_status": "Limited",   "avg_wait_h": 2.0},
+    {"name": "Thessaloniki", "berth_status": "Available", "avg_wait_h": 1.0},
+    {"name": "Volos",        "berth_status": "Available", "avg_wait_h": 0.5}
+  ],
+  "quotes": [
+    {"supplier": "Hellenic Bunker Services", "port": "Piraeus",   "item": "VLSFO bunkers", "quantity": 200, "unit": "t", "unit_price_eur": 612.0, "delivery_date": "2026-11-21", "vessel_id": "GR-002", "status": "Quoted", "source": "seed"},
+    {"supplier": "Aegean Fuel Traders",      "port": "Heraklion", "item": "VLSFO bunkers", "quantity": 200, "unit": "t", "unit_price_eur": 598.0, "delivery_date": "2026-11-20", "vessel_id": "GR-001", "status": "Quoted", "source": "seed"}
+  ]
+}

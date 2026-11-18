@@ -1,0 +1,17 @@
+services:
+  maritime-assistant:
+    build: .
+    container_name: smart_maritime_assistant
+    ports:
+      - "8501:8501"
+    environment:
+      # All optional. The app runs fully offline without any of them. Put real values in a .env file (see .env.example).
+      - LLM_PROVIDER=${LLM_PROVIDER:-auto}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - OPENAI_MODEL=${OPENAI_MODEL:-gpt-4o-mini}
+      - OLLAMA_URL=${OLLAMA_URL:-http://host.docker.internal:11434}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-llama3}
+      - AISSTREAM_API_KEY=${AISSTREAM_API_KEY:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped
