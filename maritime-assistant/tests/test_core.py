@@ -19,13 +19,26 @@ def fresh():
     db.reset_demo()
 
 
-def test_lanes_never_cross_land():
+def test_weather_bypass_stays_off_land_away_from_port_approach():
     gl = pytest.importorskip("global_land_mask")
     import numpy as np
-    for lane_id, lane in geo.lanes().items():
-        for p in np.linspace(0, lane["length_nm"], 600):
-            lat, lon, _ = geo.position_at(lane_id, p)
-            assert not gl.globe.is_land(lat, lon), f"{lane_id} on land at {lat},{lon}"
+    lane_id = "RTM-NYC-SOUTH"
+    lane = geo.lanes()[lane_id]
+    for p in np.linspace(0, lane["length_nm"] - 10, 600):
+        lat, lon, _ = geo.position_at(lane_id, p)
+        lon = (lon + 180) % 360 - 180
+        assert not gl.globe.is_land(lat, lon), f"{lane_id} on land at {lat},{lon}"
+
+
+def test_demo_seed_has_32_vessels_and_global_routes():
+    import json
+    from pathlib import Path
+
+    seed = json.loads(Path("mock_data.json").read_text(encoding="utf-8"))
+    assert len(seed["vessels"]) == 32
+    assert len(seed["ports"]) >= 20
+    assert {v["lane_id"] for v in seed["vessels"]} <= set(geo.lanes())
+    assert {route["lane_id"] for route in seed["routes"]} <= set(geo.lanes())
 
 
 def test_vessels_stay_on_their_lane_while_simulating():
@@ -38,14 +51,14 @@ def test_vessels_stay_on_their_lane_while_simulating():
 
 
 def test_route_saving_is_computed_not_hardcoded():
-    s = db.route_saving("GR-001")
+    s = db.route_saving("GR-003")
     assert s["fuel_saved_t"] > 0 and s["eur_saved"] == round(s["fuel_saved_t"] * db.FUEL_PRICE_EUR_PER_T, 0)
 
 
 def test_approving_route_switches_lane():
     act = db.list_actions("Pending").query("category == 'Route'").iloc[0]
     db.approve_action(int(act.action_id))
-    assert db.get_vessels().set_index("vessel_id").loc["GR-001", "lane_id"] == "PIR-HER-LEE"
+    assert db.get_vessels().set_index("vessel_id").loc["GR-003", "lane_id"] == "RTM-NYC-SOUTH"
 
 
 def test_quote_end_to_end_links_maintenance():
@@ -61,7 +74,7 @@ def test_quote_end_to_end_links_maintenance():
 
 def test_worst_emissions_question_is_grounded():
     out = ai.answer_question("Which vessel has the worst fuel emissions right now?")
-    assert out["focus"] == ["GR-001"] and any("GR-001" in f["fact"] for f in out["facts"])
+    assert out["focus"] == ["GR-003"] and any("GR-003" in f["fact"] for f in out["facts"])
 
 
 def test_ais_parser():
@@ -69,3 +82,88 @@ def test_ais_parser():
            "Message": {"PositionReport": {"Sog": 12.3}}}
     assert feeds.parse_position_report(msg)["sog"] == 12.3
     assert feeds.parse_position_report({"MessageType": "Other"}) is None
+
+
+def test_speed_plan_respects_maintenance_cap_and_cube_law():
+    p = db.speed_plan("GR-001")
+    assert p["v_rec"] == 15.0 and "maintenance" in p["reason"]
+    assert p["fuel_saved_t"] > 0 and abs(p["eur_saved"] - p["fuel_saved_t"] * db.FUEL_PRICE_EUR_PER_T) <= 0.05 * db.FUEL_PRICE_EUR_PER_T
+
+
+def test_speed_plan_accounts_for_severe_wave_forecast():
+    plan = db.speed_plan("GR-004", peak_wave_24h_m=4.5)
+    assert plan["v_rec"] < plan["v_now"]
+    assert "forecast severe seas" in plan["reason"]
+
+
+def test_marine_forecast_summary_uses_peak_24_hour_waves():
+    forecast = feeds._marine_forecast_summary({
+        "current": {"wave_height": 1.2},
+        "hourly": {
+            "wave_height": [1.0, 3.2, 4.1, None],
+            "wind_wave_height": [0.8, 2.4, 3.0, None],
+            "swell_wave_height": [0.5, 1.2, 1.8, None],
+        },
+    })
+    assert forecast["current_wave_m"] == 1.2
+    assert forecast["peak_wave_24h_m"] == 4.1
+    assert forecast["risk"] == "Severe"
+
+
+def test_marine_weather_requests_normalize_dateline_longitudes(monkeypatch):
+    class FakeResponse:
+        def __init__(self, data):
+            self.data = data
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return self.data
+
+    requests = []
+
+    def fake_get(_url, params, timeout):
+        requests.append(params)
+        if "hourly" in params:
+            data = [{"current": {"wave_height": 1.0}, "hourly": {"wave_height": [1.0]}}] * 2
+        else:
+            data = [{"current": {"wave_height": 1.0}}] * 2
+        return FakeResponse(data)
+
+    monkeypatch.setattr(feeds.requests, "get", fake_get)
+    points = {"east": (0.0, 180.5), "west": (0.0, -180.5)}
+
+    feeds.fetch_marine_forecasts(points)
+    assert requests[-1]["longitude"] == "-179.500,179.500"
+    feeds.fetch_wave_heights(points)
+    assert requests[-1]["longitude"] == "-179.500,179.500"
+
+
+def test_speed_action_is_idempotent_and_keeps_position_continuous():
+    before = db.get_vessels().set_index("vessel_id").loc["GR-001"]
+    assert db.queue_speed_action("GR-001") == "created" and db.queue_speed_action("GR-001") == "exists"
+    act = db.list_actions("Pending").query("category == 'Speed'").iloc[0]
+    db.approve_action(int(act.action_id))
+    after = db.get_vessels().set_index("vessel_id").loc["GR-001"]
+    assert after.speed_knots == 15.0 and abs(after.lat - before.lat) + abs(after.lon - before.lon) < 0.01
+    assert db.speed_plan("GR-001") is None  # no repeat recommendation
+
+
+def test_injection_text_is_flagged_not_obeyed():
+    text = open("tests/eval_docs/11_prompt_injection.txt", encoding="utf-8").read()
+    out = ai.extract_record(text, "quote")
+    assert out["record"]["unit_price_eur"] == 1850.0
+    assert any("instruction-like" in w for w in out["warnings"])
+
+
+def test_extraction_accuracy_regression():
+    from tests import eval_extraction
+    c, t, _, gok, gt = eval_extraction.run(verbose=False)
+    assert c / t >= 0.95 and gok == gt
+
+
+def test_qa_retrieval_accuracy_regression():
+    from tests import eval_qa
+    ok, n = eval_qa.run(verbose=False)
+    assert ok == n

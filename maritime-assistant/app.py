@@ -1,5 +1,7 @@
 import email
 import json
+import os
+import time
 from pathlib import Path
 
 import pandas as pd
@@ -12,7 +14,7 @@ import database as db
 import feeds
 import geo
 
-st.set_page_config(page_title="Fleet Operations Assistant · Greece", page_icon="⚓", layout="wide")
+st.set_page_config(page_title="Global Fleet Operations Assistant", page_icon="⚓", layout="wide")
 db.init_db()
 
 st.markdown(
@@ -45,41 +47,67 @@ def get_waves(points_json):
     return feeds.fetch_wave_heights({k: tuple(v) for k, v in json.loads(points_json).items()})
 
 
+@st.cache_data(ttl=600, show_spinner=False)
+def get_marine_forecasts(points_json):
+    import json
+    return feeds.fetch_marine_forecasts({k: tuple(v) for k, v in json.loads(points_json).items()})
+
+
 def current_waves():
     import json
     v = db.get_vessels()
     return get_waves(json.dumps({r.vessel_id: [round(r.lat, 1), round(r.lon, 1)] for r in v.itertuples()}))
 
 
+def current_marine_forecasts():
+    cached = st.session_state.get("marine_forecast_cache")
+    if cached and time.time() - cached["fetched_at"] < 600:
+        return cached["forecasts"]
+    v = db.get_vessels()
+    forecasts = get_marine_forecasts(json.dumps({r.vessel_id: [round(r.lat, 1), round(r.lon, 1)] for r in v.itertuples()}))
+    st.session_state["marine_forecast_cache"] = {"fetched_at": time.time(), "forecasts": forecasts}
+    return forecasts
+
+
 # ------------------------------------------------------------------ sidebar
 st.sidebar.title("Fleet Operations")
 live_mode = st.sidebar.toggle("Live simulation", value=True, help="Moves the fleet along its sea lanes every 5 seconds.")
-speedup = st.sidebar.select_slider("Simulation speed", options=[1, 30, 60, 120, 300], value=120, format_func=lambda x: f"{x}× real time")
+speedup = st.sidebar.select_slider("Simulation speed", options=[1,2,5,10, 30, 60, 120, 300,600,1200,2400,3600   ], value=120, format_func=lambda x: f"{x}× real time")
 show_ais = st.sidebar.toggle("Show real AIS traffic", value=bool(feeds.ais_key()), disabled=not feeds.ais_key(),
                              help="Needs AISSTREAM_API_KEY (free at aisstream.io). See README.")
 
 refresh_ais = st.sidebar.button("Refresh AIS traffic") if show_ais else False
+if st.sidebar.button("Refresh marine forecasts"):
+    st.session_state.pop("marine_forecast_cache", None)
+    get_marine_forecasts.clear()
+    current_marine_forecasts()
 
 st.sidebar.divider()
 st.sidebar.caption("Data sources")
 st.sidebar.markdown(
     f"**AI engine:** {ai.provider_label()}  \n"
-    f"**Fleet:** synthetic demo fleet  \n"
-    f"**Sea state:** Open-Meteo Marine (live)  \n"
+    f"**Fleet:** 32 synthetic vessels · global routes  \n"
+    f"**Sea state:** Open-Meteo Marine · 24 h forecast  \n"
     f"**AIS traffic:** {'AISStream (live)' if feeds.ais_key() else 'off – no API key'}"
 )
+if os.getenv("LLM_PROVIDER", "auto").lower() in ("auto", "ollama") and not os.getenv("OPENAI_API_KEY"):
+    ok, models, err = ai.ollama_status(force=st.sidebar.button("Check Ollama connection"))
+    if ok:
+        st.sidebar.success(f"Ollama connected. Models: {', '.join(models) or 'none installed'}")
+    else:
+        st.sidebar.warning(f"Ollama not reachable at {ai._ollama_url()}\n\n{err}")
 if ai.provider() == "offline":
     st.sidebar.info("No LLM configured. Everything works with rule-based extraction and answers. Add `OPENAI_API_KEY` for full natural language.")
 st.sidebar.divider()
 if st.sidebar.button("Reset demo data", help="Restores the starting fleet, quotes and approval queue."):
     db.reset_demo()
-    for k in ("extracted", "answer", "flash"):
+    for k in ("extracted", "answer", "flash", "marine_forecast_cache"):
         st.session_state.pop(k, None)
     st.rerun()
 
 # ------------------------------------------------------------------ header + KPIs
-st.title("Greek Fleet Operations Assistant")
-st.caption("Routes, fuel, maintenance and supplier quotes in one place. The assistant recommends, you approve.")
+st.title("Global Maritime Operations Assistant")
+st.caption("A 32-vessel fleet across global sea lanes. Optimize routes, fuel, weather and maintenance—with human approval.")
 
 k = db.fleet_kpis()
 c1, c2, c3, c4 = st.columns(4)
@@ -90,7 +118,7 @@ with c2.container(border=True):
 with c3.container(border=True):
     st.metric("Waiting for your approval", k["pending"])
 with c4.container(border=True):
-    st.metric("Savings in the queue", f"€{k['pending_saving_eur']:,.0f}", help="Per voyage, from pending route changes.")
+    st.metric("Savings in the queue", f"€{k['pending_saving_eur']:,.0f}", help="Estimated fuel savings from the actions waiting for approval.")
 
 if st.session_state.get("flash"):
     st.success(st.session_state.pop("flash"))
@@ -110,17 +138,41 @@ MAP_TEMPLATE = """<!doctype html><html><head><meta charset="utf-8">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js"></script>
 <script>
 const D = __DATA__;
-const KEY = "fleet-map-view";
+const KEY = "fleet-map-view-v2";
 let saved = null;
 try { saved = JSON.parse(sessionStorage.getItem(KEY)); } catch (e) {}
-const map = L.map("map", {scrollWheelZoom: true}).setView(saved ? saved.c : [38.0, 23.9], saved ? saved.z : 6);
+const map = L.map("map", {scrollWheelZoom: true}).setView(saved ? saved.c : [18, 0], saved ? saved.z : 2);
 L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {maxZoom: 12, attribution: "&copy; OpenStreetMap contributors"}).addTo(map);
 map.on("moveend", () => { try { sessionStorage.setItem(KEY, JSON.stringify({c: [map.getCenter().lat, map.getCenter().lng], z: map.getZoom()})); } catch (e) {} });
 
+function wrapLon(lon) { return ((lon + 180) % 360 + 360) % 360 - 180; }
+function splitAtDateLine(path) {
+  if (!path.length) return [];
+  const parts = [[[path[0][0], wrapLon(path[0][1])]]];
+  for (let i = 1; i < path.length; i++) {
+    const [lat1, lon1] = path[i - 1], [lat2, lon2] = path[i];
+    const west1 = wrapLon(lon1), west2 = wrapLon(lon2);
+    if (Math.abs(west2 - west1) > 180) {
+      const zone = Math.floor((lon1 + 180) / 360);
+      const boundary = lon2 > lon1 ? zone * 360 + 180 : zone * 360 - 180;
+      const t = (boundary - lon1) / (lon2 - lon1);
+      const lat = lat1 + (lat2 - lat1) * t;
+      const edge = lon2 > lon1 ? 180 : -180;
+      parts[parts.length - 1].push([lat, edge]);
+      parts.push([[lat, -edge], [lat2, west2]]);
+    } else {
+      parts[parts.length - 1].push([lat2, west2]);
+    }
+  }
+  return parts;
+}
 for (const [id, l] of Object.entries(D.lanes)) {
-  if (!l.kind) continue;
-  L.polyline(l.path, {color: l.kind === "recommended" ? "#2e9e6b" : "#0b6e8a", weight: 4, opacity: 0.85})
-    .bindTooltip(l.name + (l.kind === "recommended" ? " (recommended)" : ""), {sticky: true}).addTo(map);
+  const color = l.kind === "recommended" ? "#2e9e6b" : l.kind === "active" ? "#0b6e8a" : "#8093a3";
+  const isRoute = l.kind === "active" || l.kind === "recommended";
+  for (const path of splitAtDateLine(l.path)) {
+    L.polyline(path, {color, weight: isRoute ? 4 : 2, opacity: isRoute ? 0.85 : 0.5})
+      .bindTooltip(l.name + (l.kind === "recommended" ? " (recommended)" : ""), {sticky: true}).addTo(map);
+  }
 }
 for (const p of D.ports) {
   L.circleMarker([p.lat, p.lon], {radius: 4, color: "#10263a", fillColor: "#10263a", fillOpacity: 1, weight: 1})
@@ -151,7 +203,8 @@ function update() {
     const L2 = D.lanes[v.lane].cum[D.lanes[v.lane].cum.length - 1];
     const s = v.s0 + v.speed * sim / 3600, mod = ((s % (2 * L2)) + 2 * L2) % (2 * L2);
     const dir = mod <= L2 ? 1 : -1, prog = dir > 0 ? mod : 2 * L2 - mod;
-    m.setLatLng(laneAt(v.lane, prog));
+    const pos = laneAt(v.lane, prog);
+    m.setLatLng([pos[0], wrapLon(pos[1])]);
     const lane = D.lanes[v.lane], to = dir > 0 ? lane.destination : lane.origin, from = dir > 0 ? lane.origin : lane.destination;
     const rem = dir > 0 ? L2 - prog : prog;
     m.setPopupContent("<b>" + v.name + "</b> (" + v.id + ")<br>" + from + " → " + to + "<br>" + v.speed.toFixed(1) + " kn · ETA " + (rem / v.speed).toFixed(1) + " h");
@@ -162,6 +215,7 @@ update(); setInterval(update, 250);
 const lg = L.control({position: "bottomleft"});
 lg.onAdd = () => { const d = L.DomUtil.create("div", "legend");
   d.innerHTML = '<span class="sw" style="background:#0b6e8a"></span>Current route<br><span class="sw" style="background:#2e9e6b"></span>Recommended alternative<br>' +
+   '<span class="sw" style="background:#8093a3"></span>Other sea lane<br>' +
    '<span class="dot" style="background:#2e9e6b"></span>A/B <span class="dot" style="background:#e0a100"></span>C <span class="dot" style="background:#d6453d"></span>D/E (CII)';
   return d; };
 lg.addTo(map);
@@ -178,15 +232,14 @@ def build_map_html(vessels, routes, ais):
         elif r.status.startswith("Recommended"):
             kinds.setdefault(r.lane_id, "recommended")
     cii = routes[routes.status == "Active"].set_index("vessel_id").cii.str[0].to_dict()
-    needed = set(kinds) | set(vessels.lane_id)
     p = db.get_table_data("ports")
     data = {
         "clock": db.get_clock(),
         "ports": [{"name": r.name, "lat": r.lat, "lon": r.lon} for r in p.itertuples()],
         "lanes": {
             lid: {"path": [[round(a, 4), round(b, 4)] for a, b in lane["path"]], "cum": [round(x, 3) for x in lane["cum"]],
-                  "origin": lane["origin"], "destination": lane["destination"], "name": lane["name"], "kind": kinds.get(lid)}
-            for lid, lane in geo.lanes().items() if lid in needed
+                  "origin": lane["origin"], "destination": lane["destination"], "name": lane["name"], "kind": kinds.get(lid, "network")}
+            for lid, lane in geo.lanes().items()
         },
         "vessels": [{"id": v.vessel_id, "name": v["name"], "lane": v.lane_id, "s0": round(float(v.s0), 4), "speed": float(v.speed_knots),
                      "color": RISK_COLOR.get(cii.get(v.vessel_id), "#0b6e8a")} for _, v in vessels.iterrows()],
@@ -195,19 +248,34 @@ def build_map_html(vessels, routes, ais):
     return MAP_TEMPLATE.replace("__DATA__", json.dumps(data, sort_keys=True))
 
 
+def _approve(action_id):
+    st.session_state["flash"] = db.approve_action(int(action_id))
+
+
+def _reject(action_id):
+    db.reject_action(int(action_id))
+    st.session_state["flash"] = "Action rejected."
+
+
+def _queue_speed(vessel_id):
+    forecast_wave = current_marine_forecasts().get(vessel_id, {}).get("peak_wave_24h_m")
+    res = db.queue_speed_action(vessel_id, peak_wave_24h_m=forecast_wave)
+    st.session_state["flash"] = ("Speed change sent to the Approvals page." if res == "created"
+                                 else "A speed change for this vessel is already waiting in Approvals.")
+
+
 def action_card(a, key_prefix):
+    """Callbacks run before the page is drawn, so the card disappears in the same pass, with no st.rerun needed."""
     with st.container(border=True):
         top, btns = st.columns([4, 1.3])
         top.markdown(f"**{a.title}**  \n<span class='pill'>{a.category}</span> <span class='pill'>{a.vessel_id}</span>", unsafe_allow_html=True)
         top.write(a.rationale)
         if pd.notna(a.est_saving_eur):
-            top.caption(f"Estimated saving: €{a.est_saving_eur:,.0f} per voyage")
-        if btns.button("Approve", key=f"{key_prefix}_ok_{a.action_id}", type="primary", use_container_width=True):
-            st.session_state["flash"] = db.approve_action(int(a.action_id))
-            st.rerun()
-        if btns.button("Reject", key=f"{key_prefix}_no_{a.action_id}", use_container_width=True):
-            db.reject_action(int(a.action_id))
-            st.rerun()
+            top.caption(f"Estimated fuel saving: €{a.est_saving_eur:,.0f}")
+        btns.button("Approve", key=f"{key_prefix}_ok_{a.action_id}", type="primary", use_container_width=True,
+                    on_click=_approve, args=(a.action_id,))
+        btns.button("Reject", key=f"{key_prefix}_no_{a.action_id}", use_container_width=True,
+                    on_click=_reject, args=(a.action_id,))
 
 
 def read_upload(f):
@@ -224,12 +292,14 @@ def read_upload(f):
     return data.decode("utf-8", errors="replace")
 
 
-tab_fleet, tab_ask, tab_inbox, tab_approve, tab_data = st.tabs(
-    ["Fleet", "Ask the assistant", "Inbox", f"Approvals ({k['pending']})", "Data"]
-)
+PAGES = ["Fleet", "Ask the assistant", "Inbox", "Approvals", "Data"]
+# Navigation lives in session_state (not st.tabs), so the page never jumps back to the first one after an approval.
+# Labels must stay constant: if they change between runs (e.g. a pending count), Streamlit resets the widget to page 1.
+page = st.radio("Navigation", PAGES, horizontal=True, key="page", label_visibility="collapsed")
+st.divider()
 
 # ------------------------------------------------------------------ FLEET
-with tab_fleet:
+if page == "Fleet":
     db.set_clock(speedup=speedup, running=live_mode)
     vessels0, routes0 = db.get_vessels(), db.route_options()
     ais = []
@@ -247,9 +317,13 @@ with tab_fleet:
         @st.fragment(run_every=5 if live_mode else None)
         def status_table():
             vessels = db.get_vessels()
-            waves = current_waves()
+            forecasts = current_marine_forecasts()
             st.subheader("Fleet status")
-            t = vessels.assign(waves=vessels.vessel_id.map(waves))[["name", "voyage", "speed_knots", "progress_pct", "eta_h", "waves"]]
+            weather = pd.DataFrame.from_dict(forecasts, orient="index")
+            weather.index.name = "vessel_id"
+            weather = weather.reset_index()
+            t = vessels.merge(weather, on="vessel_id", how="left")
+            t = t[["name", "voyage", "speed_knots", "progress_pct", "eta_h", "current_wave_m", "peak_wave_24h_m", "peak_swell_24h_m", "risk"]]
             st.dataframe(
                 t, hide_index=True, use_container_width=True,
                 column_config={
@@ -257,9 +331,20 @@ with tab_fleet:
                     "speed_knots": st.column_config.NumberColumn("Speed", format="%.1f kn"),
                     "progress_pct": st.column_config.ProgressColumn("Progress", format="%d%%", min_value=0, max_value=100),
                     "eta_h": st.column_config.NumberColumn("ETA", format="%.1f h"),
-                    "waves": st.column_config.NumberColumn("Waves", format="%.1f m", help="Live, Open-Meteo Marine API"),
+                    "current_wave_m": st.column_config.NumberColumn("Current waves", format="%.1f m", help="Current wave height at the vessel's position."),
+                    "peak_wave_24h_m": st.column_config.NumberColumn("Peak waves · 24 h", format="%.1f m", help="Forecast maximum at the vessel's current position."),
+                    "peak_swell_24h_m": st.column_config.NumberColumn("Peak swell · 24 h", format="%.1f m"),
+                    "risk": st.column_config.TextColumn("Weather risk"),
                 },
             )
+            severe = t[t.risk.isin(["High", "Severe"])]
+            if len(severe):
+                st.warning(f"Weather watch: {len(severe)} vessel(s) have a high or severe wave forecast at their current position in the next 24 hours.")
+            errors = weather.error.dropna() if "error" in weather else pd.Series(dtype=str)
+            if len(errors):
+                st.caption(f"Marine forecast unavailable for some or all vessels: {errors.iloc[0]}")
+            elif len(t) and t.peak_wave_24h_m.isna().all():
+                st.caption("Live marine forecasts are unavailable. Weather-based speed adjustments are skipped.")
 
         status_table()
         if show_ais:
@@ -280,27 +365,54 @@ with tab_fleet:
             "voyage_fuel_t": st.column_config.NumberColumn("Voyage fuel", format="%.1f t"),
             "voyage_co2_t": st.column_config.NumberColumn("Voyage CO₂", format="%.1f t"),
             "voyage_cost_eur": st.column_config.NumberColumn("Fuel cost", format="€%d"),
-            "weather": "Forecast",
+            "weather": st.column_config.TextColumn("Route scenario", help="Seeded route conditions; live 24-hour forecasts are shown in Fleet status."),
         },
     )
-    s = db.route_saving("GR-001")
+    recommended_routes = ro[ro.status.str.startswith("Recommended")]
+    s = db.route_saving(recommended_routes.iloc[0].vessel_id) if not recommended_routes.empty else None
     if s:
         with st.container(border=True):
-            st.markdown("**Business value of the recommended re-route (GR-001)**")
+            st.markdown(f"**Weather-aware route recommendation ({s['vessel_id']})**")
+            st.caption(f"{s['active']} → {s['alternative']}. Scenario conditions: {s['weather_active']} versus {s['weather_alt']}.")
             voyages = st.number_input("Assumption: voyages per year on this route", 20, 600, 150, step=10)
-            a, b, c = st.columns(3)
+            a, b, c, d = st.columns(4)
             a.metric("Fuel saved per voyage", f"{s['fuel_saved_t']} t", f"-{int(s['fuel_saved_pct'])}%", delta_color="inverse")
             b.metric("CO₂ avoided per voyage", f"{s['co2_saved_t']} t")
-            c.metric("Saved per year", f"€{s['eur_saved'] * voyages:,.0f}", f"{s['co2_saved_t'] * voyages:,.0f} t CO₂")
+            c.metric("ETA impact", f"{s['extra_h']:+.1f} h", f"{s['extra_nm']:+.0f} nm")
+            d.metric("Saved per year", f"€{s['eur_saved'] * voyages:,.0f}", f"{s['co2_saved_t'] * voyages:,.0f} t CO₂")
             st.caption(f"Fuel at €{db.FUEL_PRICE_EUR_PER_T:.0f}/t and {db.CO2_T_PER_T_FUEL} t CO₂ per t of VLSFO. Demo assumptions, change them in database.py.")
 
+
+    st.subheader("Speed advisor")
+    st.caption("Balances berth arrival, maintenance speed limits and severe 24-hour wave forecasts at each vessel's current position. "
+               "Fuel burn follows speed cubed.")
+    forecast_by_vessel = current_marine_forecasts()
+    plans = [
+        p for p in (
+            db.speed_plan(v, peak_wave_24h_m=forecast_by_vessel.get(v, {}).get("peak_wave_24h_m"))
+            for v in db.get_table_data("vessels").vessel_id
+        ) if p
+    ]
+    if not plans:
+        st.info("No speed changes recommended right now.")
+    for p in plans:
+        with st.container(border=True):
+            txt, btn = st.columns([4, 1.3])
+            txt.markdown(f"**{p['name']}** ({p['vessel_id']}) to {p['destination']}: {p['v_now']:.1f} → **{p['v_rec']:.1f} kn** for the last {int(p['remaining_nm'])} nm")
+            txt.caption(f"{p['reason'].capitalize()}. Saves {p['fuel_saved_t']} t fuel, {p['co2_saved_t']} t CO₂, €{p['eur_saved']:,.0f}. "
+                        f"ETA {p['eta_now_h']} → {p['eta_rec_h']} h"
+                        + (f" ({p['delay_h']} h after the berth slot)." if p["delay_h"] > 0.05 else ", still on time for the berth slot."))
+            btn.button("Send to approvals", key=f"speed_{p['vessel_id']}", use_container_width=True,
+                       on_click=_queue_speed, args=(p["vessel_id"],))
+
 # ------------------------------------------------------------------ ASK
-with tab_ask:
+if page == "Ask the assistant":
     st.subheader("Ask in plain language")
     st.caption("Every answer shows the database facts it is built from. Nothing is executed until you approve it.")
     examples = [
-        "Which vessel has the worst fuel emissions right now, what route should it take instead, and are there any maintenance warnings for it?",
+        "Should GR-003 take the weather bypass instead of the North Atlantic mainline, and what are the fuel and CII trade-offs?",
         "Where should GR-001 refuel, and what are the cheapest bunker quotes?",
+        "Should any vessel slow down to avoid waiting at port, and what would it save?",
         "Which vessels will arrive first, and are any ports congested?",
         "What is the status of the turbocharger on Atalanta Spirit and is a spare part on order?",
     ]
@@ -321,14 +433,15 @@ with tab_ask:
         with st.expander("Facts behind this answer", expanded=True):
             st.dataframe(pd.DataFrame(res["facts"]), hide_index=True, use_container_width=True,
                          column_config={"id": "ID", "source": "Table", "fact": st.column_config.TextColumn("Fact", width="large")})
-        rel = res["related_actions"]
+        pending_now = db.list_actions("Pending")
+        rel = pending_now[pending_now.vessel_id.isin(res["focus"])] if len(pending_now) else pending_now
         if len(rel):
             st.markdown("#### Actions you can approve now")
             for a in rel.head(3).itertuples():
                 action_card(a, "ask")
 
 # ------------------------------------------------------------------ INBOX
-with tab_inbox:
+if page == "Inbox":
     st.subheader("Turn emails and reports into records")
     st.caption("Drop in a supplier quote or an incident report. The assistant extracts the fields, you check them, then save.")
     doc_type = st.radio("Document type", ["quote", "incident"], horizontal=True,
@@ -373,7 +486,7 @@ with tab_inbox:
                     st.rerun()
 
 # ------------------------------------------------------------------ APPROVALS
-with tab_approve:
+if page == "Approvals":
     pending = db.list_actions("Pending")
     st.subheader("Waiting for your decision")
     if pending.empty:
@@ -387,7 +500,7 @@ with tab_approve:
         st.dataframe(done[["action_id", "vessel_id", "category", "title", "status", "decided_at"]], hide_index=True, use_container_width=True)
 
 # ------------------------------------------------------------------ DATA
-with tab_data:
+if page == "Data":
     st.subheader("Data model")
     st.caption("The live SQLite tables the assistant works from.")
     names = ["vessels", "route_segments", "maintenance_alerts", "supplier_quotes", "ports", "actions"]

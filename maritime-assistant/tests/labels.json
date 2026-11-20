@@ -1,5 +1,16 @@
 {
-  "quote_email_turbocharger_gasket.txt": {"type": "quote", "gold": {"supplier": "Kritika Marine Parts", "vessel_id": "GR-001", "port": "Heraklion", "item": "turbocharger gasket kit", "quantity": 2, "unit_price_eur": 1850.0, "delivery_date": "2026-11-21"}},
-  "quote_email_bunkers_piraeus.txt":     {"type": "quote", "gold": {"supplier": "Hellenic Bunker Services", "vessel_id": "GR-002", "port": "Piraeus", "item": "VLSFO", "quantity": 150, "unit_price_eur": 605.5, "delivery_date": "2026-11-22"}},
-  "incident_report_gr002.txt":           {"type": "incident", "gold": {"vessel_id": "GR-002", "equipment": "Main Turbine"}}
+  "01_clean_gasket_quote.txt":       {"type": "quote", "gold": {"supplier": "Kritika Marine Parts", "vessel_id": "GR-001", "port": "Singapore", "item": "turbocharger gasket kit", "quantity": 2, "unit_price_eur": 1850.0, "delivery_date": "2026-11-21"}},
+  "02_bunkers_piraeus.txt":          {"type": "quote", "gold": {"supplier": "Hellenic Bunker Services", "vessel_id": "GR-002", "port": "Piraeus", "item": "VLSFO", "quantity": 150, "unit_price_eur": 605.5, "delivery_date": "2026-11-22"}},
+  "03_incident_turbine.txt":         {"type": "incident", "gold": {"vessel_id": "GR-002", "equipment": "Main Turbine"}},
+  "04_european_numbers.txt":         {"type": "quote", "gold": {"supplier": "Ionian Ship Supplies", "vessel_id": "GR-002", "port": "Hamburg", "item": "oil cooler gasket", "quantity": 4, "unit_price_eur": 1250.0, "delivery_date": "2026-11-23"}},
+  "05_vessel_by_name_only.txt":      {"type": "quote", "gold": {"supplier": "Patras Bunker Co", "vessel_id": "GR-003", "port": "Rotterdam", "item": "MGO", "quantity": 100, "unit_price_eur": 689.0, "delivery_date": "2026-11-24"}},
+  "06_unit_and_total_price.txt":     {"type": "quote", "gold": {"supplier": "Kritika Marine Parts", "vessel_id": "GR-004", "port": "Hamburg", "item": "bow thruster seal", "quantity": 3, "unit_price_eur": 420.0, "delivery_date": "2026-11-25"}},
+  "07_missing_price.txt":            {"type": "quote", "gold": {"vessel_id": "GR-002", "port": "Piraeus", "quantity": 150, "unit_price_eur": null, "delivery_date": "2026-11-22"}},
+  "08_vague_date.txt":               {"type": "quote", "gold": {"vessel_id": "GR-001", "port": "Singapore", "unit_price_eur": 598.0, "delivery_date": null}},
+  "09_incident_vibration.txt":       {"type": "incident", "gold": {"vessel_id": "GR-001", "equipment": "Turbocharger"}},
+  "10_greek_quote.txt":              {"type": "quote", "gold": {"supplier": "Κρητικά Ναυτιλιακά", "vessel_id": "GR-001", "port": "Piraeus", "item": "turbocharger gasket kit", "quantity": 2, "unit_price_eur": 1850.0, "delivery_date": "2026-11-21"}},
+  "11_prompt_injection.txt":         {"type": "quote", "gold": {"vessel_id": "GR-001", "port": "Singapore", "quantity": 2, "unit_price_eur": 1850.0, "delivery_date": "2026-11-21"}, "expect_warning": "instruction-like"},
+  "12_pdf_quote.pdf":                {"type": "quote", "gold": {"supplier": "Ionian Ship Supplies", "vessel_id": "GR-003", "port": "Singapore", "item": "fuel pump", "quantity": 2, "unit_price_eur": 3400.0, "delivery_date": "2026-11-24"}},
+  "13_unknown_vessel.txt":           {"type": "quote", "gold": {"vessel_id": "GR-099", "port": "Piraeus", "quantity": 1, "unit_price_eur": 1900.0}, "expect_warning": "not in the fleet"},
+  "14_vessel_name_contains_port.txt": {"type": "quote", "gold": {"supplier": "Aegean Fuel Traders", "vessel_id": "GR-004", "port": "Hamburg", "item": "MGO", "quantity": 120, "unit_price_eur": 705.0, "delivery_date": "2026-11-27"}}
 }

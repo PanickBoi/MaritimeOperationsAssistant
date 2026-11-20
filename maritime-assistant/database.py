@@ -6,6 +6,7 @@ sit on pre-validated water-only sea lanes (see geo.py / scripts/generate_sea_lan
 """
 import json
 import os
+import re
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -29,7 +30,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS vessels (
     vessel_id TEXT PRIMARY KEY, name TEXT, region TEXT,
     lat REAL, lon REAL, speed_knots REAL, destination TEXT, last_updated TEXT,
-    lane_id TEXT, progress_nm REAL, direction INTEGER, heading REAL, s0 REAL
+    lane_id TEXT, progress_nm REAL, direction INTEGER, heading REAL, s0 REAL, ref_speed REAL
 );
 CREATE TABLE IF NOT EXISTS ports (
     name TEXT PRIMARY KEY, lat REAL, lon REAL, berth_status TEXT, avg_wait_h REAL
@@ -95,9 +96,9 @@ def _seed(c):
         dest = lane["destination"] if v["direction"] > 0 else lane["origin"]
         s0 = prog if v["direction"] > 0 else 2 * lane["length_nm"] - prog  # unfolded ping-pong coordinate
         c.execute(
-            "INSERT INTO vessels VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO vessels VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (v["vessel_id"], v["name"], v["region"], lat, lon, v["speed_knots"], dest, _now(),
-             v["lane_id"], prog, v["direction"], hdg, s0),
+             v["lane_id"], prog, v["direction"], hdg, s0, v["speed_knots"]),
         )
     for p in data["ports"]:
         pos = geo.ports()[p["name"]]
@@ -205,19 +206,20 @@ def route_options():
     """Every route option with distance, voyage fuel, CO2 and cost, computed from lane geometry."""
     with _db() as c:
         routes = c.execute(
-            "SELECT r.*, v.name AS vessel_name, v.speed_knots FROM route_segments r JOIN vessels v USING(vessel_id)"
+            "SELECT r.*, v.name AS vessel_name, v.speed_knots, v.ref_speed FROM route_segments r JOIN vessels v USING(vessel_id)"
         ).fetchall()
     rows = []
     for r in routes:
         dist = geo.lane_length_nm(r["lane_id"])
         hours = dist / r["speed_knots"]
-        fuel = hours / 24 * r["fuel_consumption_tons_day"]
+        burn = r["fuel_consumption_tons_day"] * (r["speed_knots"] / r["ref_speed"]) ** 3  # cube law
+        fuel = hours / 24 * burn
         rows.append({
             "segment_id": r["segment_id"], "vessel_id": r["vessel_id"], "vessel": r["vessel_name"],
             "route": r["route_name"], "lane_id": r["lane_id"], "status": r["status"],
             "weather": r["weather_forecast"], "cii": r["emissions_rating"],
             "distance_nm": round(dist, 0), "hours": round(hours, 1),
-            "burn_t_day": r["fuel_consumption_tons_day"], "voyage_fuel_t": round(fuel, 1),
+            "burn_t_day": round(burn, 1), "voyage_fuel_t": round(fuel, 1),
             "voyage_co2_t": round(fuel * CO2_T_PER_T_FUEL, 1),
             "voyage_cost_eur": round(fuel * FUEL_PRICE_EUR_PER_T, 0),
         })
@@ -240,6 +242,86 @@ def route_saving(vessel_id):
         "extra_nm": round(b.distance_nm - a.distance_nm, 0), "extra_h": round(b.hours - a.hours, 1),
         "cii_from": a.cii, "cii_to": b.cii, "weather_active": a.weather, "weather_alt": b.weather,
     }
+
+
+
+# --------------------------------------------------------------------------- speed advisor (just-in-time arrival)
+MIN_SPEED_KN = 10.0  # operational floor (demo assumption)
+
+
+def speed_plan(vessel_id, peak_wave_24h_m=None):
+    """Recommend a slower speed for the rest of the current leg, or None.
+
+    Model: fuel burn per day follows the cube law around the service speed, so the fuel for a leg scales with speed squared.
+    Target = arrive when the berth is actually free (service-speed ETA + typical port wait) instead of arriving early and
+    waiting at anchor. Respects open maintenance limits and reduces speed in forecast severe seas.
+    """
+    v = get_vessels().set_index("vessel_id")
+    if vessel_id not in v.index:
+        return None
+    r = v.loc[vessel_id]
+    length = geo.lane_length_nm(r.lane_id)
+    remaining = (length - r.progress_nm) if r.direction > 0 else r.progress_nm
+    if remaining < 10:
+        return None
+    with _db() as c:
+        route = c.execute("SELECT fuel_consumption_tons_day FROM route_segments WHERE vessel_id=? AND status='Active'", (vessel_id,)).fetchone()
+        port = c.execute("SELECT * FROM ports WHERE name=?", (r.destination,)).fetchone()
+        alerts = c.execute("SELECT recommended_action FROM maintenance_alerts WHERE vessel_id=?", (vessel_id,)).fetchall()
+    if not route:
+        return None
+    wait = float(port["avg_wait_h"]) if port else 0.0
+    cap = None
+    for (txt,) in alerts:
+        m = re.search(r"speed to (\d+(?:\.\d+)?)\s*(?:knots|kn)", txt or "", re.I)
+        if m:
+            cap = min(cap or 99.0, float(m.group(1)))
+    v0, ref = float(r.speed_knots), float(r.ref_speed)
+    k = route["fuel_consumption_tons_day"] / ref ** 3
+
+    def fuel(speed):
+        return remaining / 24 * k * speed ** 2
+
+    v_jit = remaining / (remaining / ref + wait)
+    weather_limit = max(MIN_SPEED_KN, v0 * 0.85) if peak_wave_24h_m is not None and peak_wave_24h_m >= 4.0 else None
+    limits = [v_jit, cap, weather_limit]
+    target = min(limit for limit in limits if limit is not None)
+    v_rec = round(max(MIN_SPEED_KN, min(target, v0)), 1)
+    if v_rec > v0 - 0.5:
+        return None
+    if weather_limit is not None and weather_limit < v_jit and (cap is None or weather_limit < cap):
+        reason = f"reduce speed for forecast severe seas ({peak_wave_24h_m:.1f} m peak waves in the next 24 h at the current position)"
+    elif cap and cap <= v_jit + 0.05:
+        reason = f"open maintenance alert limits speed to {cap:g} kn"
+    else:
+        reason = f"arrive when the berth is free ({port['berth_status'].lower()}, about {wait:g} h wait) instead of waiting at anchor"
+    saved = fuel(v0) - fuel(v_rec)
+    slot_h = remaining / ref + wait
+    return {
+        "vessel_id": vessel_id, "name": r["name"], "destination": r.destination, "remaining_nm": round(remaining, 0),
+        "v_now": v0, "v_rec": v_rec, "reason": reason, "cap": cap, "wait_h": wait,
+        "fuel_saved_t": round(saved, 1), "co2_saved_t": round(saved * CO2_T_PER_T_FUEL, 1), "eur_saved": round(saved * FUEL_PRICE_EUR_PER_T, 0),
+        "eta_now_h": round(remaining / v0, 1), "eta_rec_h": round(remaining / v_rec, 1),
+        "delay_h": round(max(0.0, remaining / v_rec - slot_h), 1),
+    }
+
+
+def queue_speed_action(vessel_id, peak_wave_24h_m=None):
+    """Create a pending speed action from the current plan. Returns 'created', 'exists' or 'none'."""
+    plan = speed_plan(vessel_id, peak_wave_24h_m=peak_wave_24h_m)
+    if not plan:
+        return "none"
+    with _db() as c:
+        if c.execute("SELECT 1 FROM actions WHERE vessel_id=? AND category='Speed' AND status='Pending'", (vessel_id,)).fetchone():
+            return "exists"
+        timing = (f"{plan['delay_h']} h later than the berth slot" if plan["delay_h"] > 0.05 else "still on time for the berth slot")
+        create_action(
+            c, vessel_id, "Speed", f"Set {vessel_id} speed to {plan['v_rec']} kn",
+            f"Slow from {plan['v_now']} to {plan['v_rec']} kn for the last {int(plan['remaining_nm'])} nm to {plan['destination']}: {plan['reason']}. "
+            f"Saves {plan['fuel_saved_t']} t fuel and {plan['co2_saved_t']} t CO2; ETA {plan['eta_now_h']} to {plan['eta_rec_h']} h, {timing}.",
+            plan["eur_saved"], {"type": "speed", "vessel_id": vessel_id, "speed": plan["v_rec"]},
+        )
+    return "created"
 
 
 # --------------------------------------------------------------------------- actions (human approval queue)
@@ -294,6 +376,14 @@ def approve_action(action_id):
             c.execute("UPDATE route_segments SET status='Active' WHERE segment_id=?", (seg["segment_id"],))
             c.execute("UPDATE vessels SET lane_id=?, progress_nm=?, s0=? WHERE vessel_id=?", (seg["lane_id"], prog, s0, seg["vessel_id"]))
             msg = f"{seg['vessel_id']} re-routed via {seg['route_name']}. The map now shows the new lane."
+        elif p["type"] == "speed":
+            c.commit()
+            sync_positions()
+            v = c.execute("SELECT * FROM vessels WHERE vessel_id=?", (p["vessel_id"],)).fetchone()
+            sim = _sim_elapsed(_clock(c), time.time())
+            s_now = v["s0"] + v["speed_knots"] * sim / 3600.0  # keep the position continuous across the speed change
+            c.execute("UPDATE vessels SET speed_knots=?, s0=? WHERE vessel_id=?", (p["speed"], s_now - p["speed"] * sim / 3600.0, p["vessel_id"]))
+            msg = f"{p['vessel_id']} speed set to {p['speed']} kn. ETA and fuel burn updated across the app."
         elif p["type"] == "maintenance":
             c.execute("UPDATE maintenance_alerts SET spare_part_ordered='Approved - order placed' WHERE alert_id=?", (p["alert_id"],))
             msg = "Spare-part order approved and logged."

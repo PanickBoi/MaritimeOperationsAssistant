@@ -1,0 +1,2 @@
+Bridge report 18/11/2026 14:20
+Vessel: GR-001. Turbocharger vibration alarm triggered, vibration reached 9.2 mm/s. Recommended action: inspect turbocharger gasket before the Heraklion call.
