@@ -1,19 +1,20 @@
-# Greek Fleet Operations Assistant
+# Global Maritime Operations Assistant
 
-A GenAI-powered operations assistant for a Greek ferry fleet, built for the **Netcompany Hackathon Athens 2026**, challenge *Smart Maritime Operations Assistant*.
+A GenAI-powered operations assistant for a synthetic 32-vessel fleet sailing global sea lanes, built for the **Netcompany Hackathon Athens 2026**, challenge *Smart Maritime Operations Assistant*.
 
-It combines three of the suggested directions in one workflow: **routes and fuel/emissions**, **predictive maintenance**, and **supply chain** (supplier emails turned into orders). The assistant recommends. A person approves.
+It combines **route and fuel optimization**, **weather-aware operations**, **port calls** (arrive when the berth is free), **predictive maintenance**, and **supply chain** (supplier emails turned into orders). The assistant recommends. A person approves.
 
 ## The scenario
 
-Atalanta Spirit (GR-001) is sailing Piraeus → Heraklion in Force 7 Meltemi winds. It is the fleet's worst emitter (CII rating D), and its turbocharger is at 82% wear.
+Ionian Star (GR-003) is on the Rotterdam–New York corridor in a seeded Force 7 gale scenario. The app compares its active North Atlantic route with a southern weather bypass; Atalanta Spirit (GR-001) separately demonstrates an 82%-wear turbocharger alert. The global fleet view covers 32 synthetic vessels, 20 ports and connected sea lanes across the Mediterranean, Atlantic, Pacific and Indian oceans.
 
 1. A supplier emails a quote for a replacement gasket kit.
 2. The assistant turns the email into a structured record, and you check it.
-3. You ask in plain language: *"Which vessel has the worst emissions, what route should it take instead, and are there maintenance warnings?"* The answer comes with the exact database facts behind it.
-4. You approve two actions: the supplier order and a leeward re-route. The order closes the maintenance alert, and the vessel visibly changes course on the map.
+3. You ask whether GR-003 should take the weather bypass. The answer cites the active and alternative route conditions, calculated fuel/CO₂/cost, and ETA trade-off.
+4. The live speed advisor also balances berth arrival and maintenance limits against 24-hour waves forecast at each vessel's current position.
+5. You approve the route and supplier actions. The vessel changes to the approved lane; no recommendation is applied automatically.
 
-**Business value (computed in the app, not hard-coded):** the leeward route saves about 4.5 t of fuel, 14 t of CO₂ and about €2,700 per voyage on this one vessel. At 150 voyages a year that is roughly €400k. All figures use stated demo assumptions: €600/t fuel, 3.151 t CO₂ per t of VLSFO.
+Route distance, ETA, fuel, CO₂ and cost comparisons are computed from route geometry and seeded vessel consumption assumptions. In the GR-003 scenario, the bypass is about 14 nm longer and 0.7 h slower, but models lower daily fuel burn in the milder sea state. These are illustrative demo values, not live voyage guarantees. Fuel is €600/t and VLSFO emissions use 3.151 t CO₂/t fuel.
 
 ## Run it
 
@@ -27,7 +28,7 @@ docker compose up --build
 
 Open **http://localhost:8501**.
 
-The app works immediately with no keys and no internet. Without an LLM it uses a rule-based extractor and rule-based answers. To get full natural-language answers, add a key:
+The app works without API keys; fleet data and the rule-based assistant are local. Internet access is needed for live marine forecasts, map tiles and the optional AIS overlay. Without an LLM it uses a rule-based extractor and rule-based answers. To get full natural-language answers, add a key:
 
 ```bash
 cp .env.example .env
@@ -46,7 +47,7 @@ Keys are read from environment variables only. `.env` is git-ignored and never b
 
 ## How to use the app
 
-**Fleet** shows the live map and fleet table. Ships move along validated sea lanes. Drag and scroll the map and it keeps your view. Blue lines are current routes, green is the AI-recommended alternative, and marker colour is the emissions rating (green A/B, amber C, red D/E). Below the map are the route comparison and the business-value panel.
+**Fleet** opens on a global map with the 32 simulated vessels, 20 ports and worldwide sea lanes. Ships move along synthetic illustrative routes; pan and zoom are preserved. Blue lines are current routes, green is a recommended alternative, and marker colour is the emissions rating (green A/B, amber C, red D/E). The route table compares distance, ETA, fuel, CO₂, cost and seeded sea-state conditions. The status table includes current waves and peak wave/swell forecasts for the next 24 hours at each vessel's current position; severe forecasts inform the speed advisor.
 
 **Ask the assistant** lets you pick an example question or type your own. You get an answer, a recommendation, a table of "Facts behind this answer", and the actions you can approve right there.
 
@@ -56,16 +57,20 @@ Keys are read from environment variables only. `.env` is git-ignored and never b
 3. Click **Extract fields**, then check and edit the table.
 4. Click **Save and send for approval**.
 
-**Approvals** lists everything waiting for a decision. **Approve** executes the action against the data: a route change moves the vessel to the new lane, and a quote approval drafts a purchase order and closes the linked maintenance alert. **Reject** discards it.
+**Speed advisor** (bottom of the Fleet tab) recommends a speed for the rest of a leg, accounting for berth wait, maintenance limits and severe 24-hour wave forecasts when live weather is available. Fuel burn follows the cube of speed, so arriving when the berth is free instead of waiting at anchor can save fuel. Click *Send to approvals* to queue a recommendation.
+
+**Approvals** lists everything waiting for a decision. **Approve** executes the action against the data: a route change moves the vessel to the new lane, a speed change updates its speed, ETA and fuel burn everywhere, and a quote approval drafts a purchase order and closes the linked maintenance alert. **Reject** discards it.
 
 **Data** shows the live tables. Use **Reset demo data** in the sidebar to return to the starting state at any time.
 
 ### Suggested 3-minute demo
 
-1. Fleet tab: point out the red vessel and the green alternative lane.
-2. Inbox: load `quote_email_turbocharger_gasket.txt`, extract, save.
-3. Ask: run the first example question and show the facts table.
-4. Approvals: approve the quote, then the re-route. Go back to Fleet and watch the vessel switch lane.
+1. Fleet tab: show the global fleet and the blue North Atlantic route versus the green southern bypass.
+2. Ask: run the first example and show the route facts, weather scenario, fuel/CO₂ savings and ETA trade-off.
+3. Fleet route optimizer: select any of the 32 vessels, adjust fuel/ETA/weather/CII weights, compare its candidates, then send the highest-scoring route to approvals.
+4. Approvals: approve the GR-003 route recommendation and return to Fleet to see the approved lane change.
+5. Inbox: load `quote_email_turbocharger_gasket.txt`, extract the quote, and save it for approval.
+6. Approvals: approve the quote; optionally show the live weather-aware speed advisor.
 
 ## Features
 
@@ -73,8 +78,12 @@ Keys are read from environment variables only. `.env` is git-ignored and never b
 - Emails and PDFs converted into validated records (supplier, vessel, port, item, quantity, price, delivery date), with a human review step.
 - Plain-language Q&A where **every answer lists the facts it used**.
 - Human-in-the-loop approvals that change the data.
-- Real fuel, CO₂ and cost arithmetic from route geometry, vessel speed and burn rate.
-- Live sea-state per vessel from the Open-Meteo Marine API (no key).
+- Real fuel, CO₂ and cost arithmetic from route geometry, vessel speed and burn rate (cube law around the service speed).
+- A repeatable multi-objective route optimizer is available for any vessel. It compares alternatives against that vessel's current active route using adjustable fuel, ETA, weather and CII weights. Re-run after conditions or route changes; only one route action can be pending per vessel, and recommendations below 5% fuel or €10,000 savings are suppressed. Route changes remain approval-gated and optimized lane geometry is persisted.
+- 24-hour marine forecast at each vessel's current position, including peak waves, wind waves and swell.
+- Weather-aware speed advisor: just-in-time arrival at congested berths, respecting maintenance speed limits and reducing speed in forecast severe seas.
+- Prompt-injection guard: instruction-like text in an email is flagged and treated as data, and the LLM is told the document is untrusted.
+- Live sea state and 24-hour marine forecast per vessel from the Open-Meteo Marine API (no key).
 - Optional real AIS traffic overlay from AISStream.
 - Works with OpenAI, local Ollama, or fully offline.
 
@@ -83,7 +92,7 @@ Keys are read from environment variables only. `.env` is git-ignored and never b
 ```mermaid
 flowchart LR
   subgraph UI[Streamlit UI]
-    F[Fleet map] --- A[Ask] --- I[Inbox] --- P[Approvals]
+    F[Fleet map, Leaflet] --- A[Ask] --- I[Inbox] --- P[Approvals]
   end
   I -->|text| X[Extraction]
   A -->|question| R[Fact retrieval]
@@ -114,20 +123,32 @@ erDiagram
 - **Offline fallback:** every GenAI path has a deterministic fallback, so the demo never depends on a network or an API key.
 - **Safety:** the assistant can only create *pending* actions. Nothing changes until a person approves it.
 
-### Why the vessels stay on water
+### How route geometry is represented
 
-Positions are not random jitter. Each vessel has a sea lane and a distance travelled along it, and its position is calculated from those. The lanes were generated once by `scripts/generate_sea_lanes.py` using a 1 km land mask and A* routing with a safety buffer from the coast. Tests sample every lane and fail if any point is on land.
+Positions are not random jitter. Each vessel has a sea lane and a distance travelled along it, and its position is calculated from those. These synthetic polylines are for global visualization, not navigation: port approaches and narrow canals/straits are schematic, and the complete legacy fleet is not certified against a land mask. The new Rotterdam–New York bypass is sampled over its open-ocean segment; its final 10 nm are treated as the port approach.
 
 ## Testing and accuracy
 
 ```bash
 pip install -r requirements.txt -r requirements-dev.txt
-python -m pytest -q tests
-python -m tests.eval_extraction
+python -m pytest -q tests          # 28 tests, including repeatable fleet-wide route optimization and headless UI tests
+python -m tests.eval_extraction    # extraction accuracy on 14 labelled documents
+python -m tests.eval_qa            # fact-retrieval accuracy for 10 questions
 ```
 
-- `tests/test_core.py`: lanes never cross land, vessels stay on lanes, savings are computed, the approval workflow, the end-to-end email flow, grounded Q&A and the AIS parser.
-- `tests/eval_extraction.py`: field-level accuracy on labelled sample documents, using whichever provider is configured. The offline extractor scores 16/16 on the three bundled samples. That is a small set, so treat it as a regression check, not a benchmark. Add your own labelled emails to `tests/labels.json`.
+Measured results (offline rule-based mode, no LLM):
+
+| Check | Result |
+|---|---|
+| Extraction, field accuracy over 14 documents (clean, European number formats, vessel by name, missing price, vague date, PDF, Greek, unknown vessel, prompt injection) | **77/78 fields (99%)** |
+| Injection / unknown-vessel warnings raised | 2/2 |
+| Q&A fact retrieval (right vessel, right facts, no unrelated facts) | **10/10** |
+
+Read these numbers with two caveats:
+- I wrote both the documents and the rules, and the first run exposed two real bugs (a regex that swallowed prices, and a ship named *Thessaloniki Express* being read as a port), which I fixed. The set is a regression suite, not an independent benchmark.
+- The one missed field is a Greek-language item description that needs real language understanding. That is what the LLM mode is for. LLM-mode accuracy depends on your model, so run `python -m tests.eval_extraction` with your key or Ollama to measure it on your setup.
+
+Add your own labelled emails to `tests/eval_docs/` and `tests/labels.json`.
 
 ## Data and privacy
 
@@ -139,8 +160,9 @@ python -m tests.eval_extraction
 
 - The managed fleet is simulated. Real AIS data is shown only as an optional overlay, because a public feed cannot represent a company's own vessels.
 - Sea lanes are simplified A* routes, not navigational charts. They are for demonstration and are not for navigation.
-- The fuel burn rates, CII ratings, wear levels and prices are demo values.
-- The AIS overlay needs a free key and AISStream is a beta service with no uptime guarantee.
+- The fuel burn rates, CII ratings, wear levels, route alternative conditions and prices are demo values. The route bypass compares seeded scenario conditions; live forecast data is sampled at the vessel's current position, not along its full future route, and is not navigational advice. The speed advisor assumes the berth slot equals the service-speed ETA plus the port's typical wait, uses a 10 kn operational floor, and only applies a weather speed adjustment for forecast peak waves of at least 4 m.
+- The map loads Leaflet and OpenStreetMap tiles from the internet, so the map needs a connection. The map animates ships in the browser and is not redrawn by the 5-second refresh, which is what keeps your pan and zoom in place.
+- The AIS overlay is a snapshot (press *Refresh AIS traffic* in the sidebar to update it) and needs a free key and AISStream is a beta service with no uptime guarantee.
 
 ## Project layout
 
@@ -154,5 +176,5 @@ sea_lanes.json          Pre-computed water-only lanes
 mock_data.json          Synthetic seed data
 sample_data/            Example emails and report
 scripts/                Lane generator (dev only)
-tests/                  Unit tests and extraction evaluation
+tests/                  Unit tests, 14 labelled documents, extraction and Q&A evaluations
 ```
