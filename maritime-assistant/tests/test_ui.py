@@ -66,3 +66,11 @@ def test_email_to_approved_order_end_to_end(app):
 def test_speed_advisor_button_queues_an_action(app):
     buttons(app, "Send to approvals")[0].click().run()
     assert len(db.list_actions("Pending").query("category == 'Speed'")) == 1 and not app.exception
+
+
+def test_route_optimizer_can_be_re_run_for_any_fleet_vessel(app):
+    optimizer = next(s for s in app.selectbox if s.label == "Vessel to optimize")
+    assert len(optimizer.options) == 32
+    buttons(app, "Re-optimize against current active route")[0].click().run()
+    assert not app.exception
+    assert any("Last run:" in caption.value for caption in app.caption)

@@ -24,7 +24,9 @@ SEED_FILE = Path(__file__).parent / "mock_data.json"
 FUEL_PRICE_EUR_PER_T = 600.0
 CO2_T_PER_T_FUEL = 3.151  # IMO emission factor for VLSFO
 
-TABLES = {"vessels", "ports", "route_segments", "maintenance_alerts", "supplier_quotes", "actions"}
+TABLES = {"vessels", "ports", "route_segments", "maintenance_alerts", "supplier_quotes", "actions", "custom_lanes"}
+ROUTE_MIN_SAVING_PCT = 5.0
+ROUTE_MIN_SAVING_EUR = 10_000.0
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS vessels (
@@ -53,6 +55,9 @@ CREATE TABLE IF NOT EXISTS actions (
     rationale TEXT, est_saving_eur REAL, status TEXT DEFAULT 'Pending', payload TEXT,
     created_at TEXT, decided_at TEXT
 );
+CREATE TABLE IF NOT EXISTS custom_lanes (
+    lane_id TEXT PRIMARY KEY, name TEXT, origin TEXT, destination TEXT, path_json TEXT
+);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
 """
 
@@ -76,6 +81,9 @@ def _now():
 def init_db():
     with _db() as c:
         c.executescript(SCHEMA)
+        for lane in c.execute("SELECT * FROM custom_lanes").fetchall():
+            geo.register_lane(lane["lane_id"], lane["name"], lane["origin"], lane["destination"],
+                              json.loads(lane["path_json"]))
         if c.execute("SELECT COUNT(*) FROM vessels").fetchone()[0] == 0:
             _seed(c)
 
@@ -216,6 +224,7 @@ def route_options():
         fuel = hours / 24 * burn
         rows.append({
             "segment_id": r["segment_id"], "vessel_id": r["vessel_id"], "vessel": r["vessel_name"],
+            "speed_knots": r["speed_knots"],
             "route": r["route_name"], "lane_id": r["lane_id"], "status": r["status"],
             "weather": r["weather_forecast"], "cii": r["emissions_rating"],
             "distance_nm": round(dist, 0), "hours": round(hours, 1),
@@ -242,6 +251,132 @@ def route_saving(vessel_id):
         "extra_nm": round(b.distance_nm - a.distance_nm, 0), "extra_h": round(b.hours - a.hours, 1),
         "cii_from": a.cii, "cii_to": b.cii, "weather_active": a.weather, "weather_alt": b.weather,
     }
+
+
+def optimize_routes(vessel_id, fuel_weight=40.0, eta_weight=25.0, weather_weight=25.0, emissions_weight=10.0):
+    """Rank route candidates with a transparent deterministic multi-objective score."""
+    df = route_options()
+    df = df[(df.vessel_id == vessel_id) & (df.status != "Superseded")].copy()
+    if df.empty:
+        return pd.DataFrame()
+
+    active = df[df.status == "Active"]
+    if active.empty:
+        active = df.iloc[[0]]
+    active_row = active.iloc[0]
+    vessel_name = active_row["vessel"]
+    vessel_speed = float(active_row["speed_knots"])
+    active_lane = geo.lanes()[active_row["lane_id"]]
+    origin = active_lane["origin"]
+    destination = active_lane["destination"]
+
+    existing_lane_ids = set(df["lane_id"])
+    generated_count = 0
+    for candidate in geo.alternative_lane_paths(origin, destination, limit=4):
+        candidate_lane_ids = tuple(candidate["lane_ids"])
+        if active_row["lane_id"] in candidate_lane_ids:
+            continue
+        lane_id = "OPT-" + vessel_id + "-" + "-".join(candidate_lane_ids)
+        if lane_id in existing_lane_ids:
+            continue
+        geo.register_lane(
+            lane_id,
+            "Optimized via " + " -> ".join(candidate_lane_ids),
+            origin,
+            destination,
+            candidate["path"],
+        )
+        distance = geo.lane_length_nm(lane_id)
+        hours = distance / vessel_speed
+        burn = float(active_row["burn_t_day"])
+        fuel = hours / 24 * burn
+        df = pd.concat([df, pd.DataFrame([{
+            "segment_id": None,
+            "vessel_id": vessel_id,
+            "vessel": vessel_name,
+            "speed_knots": vessel_speed,
+            "route": "Optimized via " + " -> ".join(candidate_lane_ids),
+            "lane_id": lane_id,
+            "status": "Optimized candidate",
+            "weather": active_row["weather"],
+            "cii": active_row["cii"],
+            "distance_nm": round(distance, 0),
+            "hours": round(hours, 1),
+            "burn_t_day": round(burn, 1),
+            "voyage_fuel_t": round(fuel, 1),
+            "voyage_co2_t": round(fuel * CO2_T_PER_T_FUEL, 1),
+            "voyage_cost_eur": round(fuel * FUEL_PRICE_EUR_PER_T, 0),
+        }])], ignore_index=True)
+        generated_count += 1
+
+    if generated_count == 0:
+        base_path = active_lane["path"]
+        for label, latitude_shift in (("Northern", 1.5), ("Southern", -1.5)):
+            lane_id = f"OPT-{vessel_id}-{active_row['lane_id']}-{label.upper()}"
+            adjusted_path = [
+                (max(-85.0, min(85.0, lat + latitude_shift)), lon)
+                for lat, lon in base_path
+            ]
+            geo.register_lane(lane_id, label + " " + active_row["route"], origin, destination, adjusted_path)
+            distance = geo.lane_length_nm(lane_id)
+            hours = distance / vessel_speed
+            burn = float(active_row["burn_t_day"])
+            fuel = hours / 24 * burn
+            df = pd.concat([df, pd.DataFrame([{
+                "segment_id": None,
+                "vessel_id": vessel_id,
+                "vessel": vessel_name,
+                "speed_knots": vessel_speed,
+                "route": label + " " + active_row["route"],
+                "lane_id": lane_id,
+                "status": "Optimized candidate",
+                "weather": active_row["weather"],
+                "cii": active_row["cii"],
+                "distance_nm": round(distance, 0),
+                "hours": round(hours, 1),
+                "burn_t_day": round(burn, 1),
+                "voyage_fuel_t": round(fuel, 1),
+                "voyage_co2_t": round(fuel * CO2_T_PER_T_FUEL, 1),
+                "voyage_cost_eur": round(fuel * FUEL_PRICE_EUR_PER_T, 0),
+            }])], ignore_index=True)
+
+    def normalized(values):
+        lo, hi = float(values.min()), float(values.max())
+        if hi <= lo:
+            return pd.Series(0.0, index=values.index)
+        return (values.astype(float) - lo) / (hi - lo)
+
+    def weather_risk(text):
+        m = re.search(r"\bForce\s*(\d)", str(text), re.I)
+        return float(m.group(1)) if m else 5.0
+
+    def cii_risk(rating):
+        letter = str(rating).strip().upper()[:1]
+        return {"A": 1.0, "B": 2.0, "C": 3.0, "D": 4.0, "E": 5.0}.get(letter, 3.0)
+
+    total_weight = max(1.0, fuel_weight + eta_weight + weather_weight + emissions_weight)
+    metrics = pd.DataFrame(index=df.index)
+    metrics["fuel"] = normalized(df["voyage_fuel_t"])
+    metrics["eta"] = normalized(df["hours"])
+    metrics["weather"] = normalized(df["weather"].map(weather_risk))
+    metrics["emissions"] = normalized(df["cii"].map(cii_risk))
+    df["score"] = (
+        100.0
+        - 100.0 * (
+            fuel_weight / total_weight * metrics["fuel"]
+            + eta_weight / total_weight * metrics["eta"]
+            + weather_weight / total_weight * metrics["weather"]
+            + emissions_weight / total_weight * metrics["emissions"]
+        )
+    ).round(1)
+
+    active = df[df.status == "Active"]
+    if not active.empty:
+        active_row = active.iloc[0]
+        df["vs_active_fuel_t"] = (df["voyage_fuel_t"] - active_row["voyage_fuel_t"]).round(1)
+        df["vs_active_hours"] = (df["hours"] - active_row["hours"]).round(1)
+
+    return df.sort_values(["score", "voyage_cost_eur"], ascending=[False, True]).reset_index(drop=True)
 
 
 
@@ -324,6 +459,61 @@ def queue_speed_action(vessel_id, peak_wave_24h_m=None):
     return "created"
 
 
+def queue_route_action(vessel_id, segment_id=None, lane_id=None):
+    """Queue the selected optimized route for approval; never execute it immediately."""
+    optimized = optimize_routes(vessel_id)
+    if lane_id is not None:
+        selected = optimized[optimized.lane_id == lane_id]
+    else:
+        selected = optimized[optimized.segment_id == segment_id]
+    if selected.empty:
+        return "none"
+    route = selected.iloc[0]
+    active = optimized[optimized.status == "Active"]
+    if active.empty:
+        return "none"
+    with _db() as c:
+        if c.execute(
+            "SELECT 1 FROM actions WHERE vessel_id=? AND category='Route' AND status='Pending'",
+            (vessel_id,),
+        ).fetchone():
+            return "exists"
+        active_route = active.iloc[0]
+        fuel_saved = round(active_route["voyage_fuel_t"] - route["voyage_fuel_t"], 1)
+        fuel_saved_pct = 100.0 * fuel_saved / max(float(active_route["voyage_fuel_t"]), 0.001)
+        eur_saved = round(fuel_saved * FUEL_PRICE_EUR_PER_T, 0)
+        if fuel_saved_pct < ROUTE_MIN_SAVING_PCT and eur_saved < ROUTE_MIN_SAVING_EUR:
+            return "below_threshold"
+        co2_saved = round(fuel_saved * CO2_T_PER_T_FUEL, 1)
+        create_action(
+            c, vessel_id, "Route", f"Switch {vessel_id} to {route['route']}",
+            f"Optimized score {route['score']:.1f}/100. "
+            f"{active_route['weather']} -> {route['weather']}; "
+            f"{fuel_saved:+.1f} t voyage fuel, {route['vs_active_hours']:+.1f} h ETA, "
+            f"{route['distance_nm'] - active_route['distance_nm']:+.0f} nm.",
+            eur_saved if eur_saved > 0 else None,
+            _route_action_payload(route),
+        )
+    return "created"
+
+
+def _route_action_payload(route):
+    if pd.notna(route["segment_id"]):
+        return {"type": "route", "segment_id": int(route["segment_id"])}
+    lane = geo.lanes()[route["lane_id"]]
+    return {
+        "type": "route",
+        "lane_id": route["lane_id"],
+        "route_name": route["route"],
+        "weather": route["weather"],
+        "cii": route["cii"],
+        "fuel_t_day": route["burn_t_day"],
+        "origin": lane["origin"],
+        "destination": lane["destination"],
+        "path": lane["path"],
+    }
+
+
 # --------------------------------------------------------------------------- actions (human approval queue)
 def create_action(c, vessel_id, category, title, rationale, est_saving, payload):
     c.execute(
@@ -335,13 +525,26 @@ def create_action(c, vessel_id, category, title, rationale, est_saving, payload)
 def _seed_actions(c):
     c.commit()
     for vid in [r[0] for r in c.execute("SELECT DISTINCT vessel_id FROM route_segments").fetchall()]:
-        s = route_saving(vid)
-        if s:
+        ranked = optimize_routes(vid)
+        active = ranked[ranked.status == "Active"] if not ranked.empty else ranked
+        candidates = ranked[ranked.status != "Active"] if not ranked.empty else ranked
+        if not active.empty and not candidates.empty:
+            best = candidates.iloc[0]
+            a = active.iloc[0]
+            fuel_saved = round(a["voyage_fuel_t"] - best["voyage_fuel_t"], 1)
+            fuel_saved_pct = 100.0 * fuel_saved / max(float(a["voyage_fuel_t"]), 0.001)
+            eur_saved = fuel_saved * FUEL_PRICE_EUR_PER_T
+            if fuel_saved_pct < ROUTE_MIN_SAVING_PCT and eur_saved < ROUTE_MIN_SAVING_EUR:
+                continue
+            payload = _route_action_payload(best)
             create_action(
-                c, vid, "Route", f"Switch {vid} to {s['alternative']}",
-                f"Avoids {s['weather_active'].lower()}; saves {s['fuel_saved_t']} t fuel ({int(s['fuel_saved_pct'])}%) and "
-                f"{s['co2_saved_t']} t CO2 per voyage for +{int(s['extra_nm'])} nm. CII {s['cii_from'][0]} → {s['cii_to'][0]}.",
-                s["eur_saved"], {"type": "route", "segment_id": s["segment_id"]},
+                c, vid, "Route", f"Switch {vid} to {best['route']}",
+                f"Best deterministic optimization score {best['score']:.1f}/100. "
+                f"{a['weather']} -> {best['weather']}; "
+                f"{fuel_saved:+.1f} t voyage fuel and {best['vs_active_hours']:+.1f} h ETA "
+                f"for {best['distance_nm'] - a['distance_nm']:+.0f} nm.",
+                round(fuel_saved * FUEL_PRICE_EUR_PER_T, 0) if fuel_saved > 0 else None,
+                payload,
             )
     for a in c.execute("SELECT * FROM maintenance_alerts WHERE spare_part_ordered='Pending Approval'").fetchall():
         create_action(
@@ -366,7 +569,36 @@ def approve_action(action_id):
         if p["type"] == "route":
             c.commit()
             sync_positions()
-            seg = c.execute("SELECT * FROM route_segments WHERE segment_id=?", (p["segment_id"],)).fetchone()
+            seg = None
+            if "segment_id" in p:
+                seg = c.execute("SELECT * FROM route_segments WHERE segment_id=?", (p["segment_id"],)).fetchone()
+            else:
+                lane_id = p["lane_id"]
+                lane = geo.lanes().get(lane_id)
+                if lane is None and p.get("path"):
+                    lane = geo.register_lane(
+                        lane_id, p["route_name"], p["origin"], p["destination"], p["path"]
+                    )
+                if lane is None:
+                    candidates = optimize_routes(a["vessel_id"])
+                    candidate = candidates[candidates.lane_id == lane_id]
+                    if candidate.empty:
+                        raise ValueError(f"Unable to reconstruct optimized lane '{lane_id}'.")
+                    lane = geo.lanes()[lane_id]
+                c.execute(
+                    "INSERT OR REPLACE INTO custom_lanes (lane_id,name,origin,destination,path_json) VALUES (?,?,?,?,?)",
+                    (lane_id, lane["name"], lane["origin"], lane["destination"],
+                     json.dumps(lane["path"])),
+                )
+                c.execute(
+                    "INSERT INTO route_segments (vessel_id,lane_id,route_name,weather_forecast,fuel_consumption_tons_day,emissions_rating,status) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (a["vessel_id"], lane_id, p["route_name"], p["weather"], p["fuel_t_day"], p["cii"], "Candidate"),
+                )
+                seg = c.execute(
+                    "SELECT * FROM route_segments WHERE vessel_id=? AND lane_id=? ORDER BY segment_id DESC LIMIT 1",
+                    (a["vessel_id"], lane_id),
+                ).fetchone()
             v = c.execute("SELECT * FROM vessels WHERE vessel_id=?", (seg["vessel_id"],)).fetchone()
             prog = geo.nearest_progress(seg["lane_id"], v["lat"], v["lon"])
             new_len = geo.lane_length_nm(seg["lane_id"])

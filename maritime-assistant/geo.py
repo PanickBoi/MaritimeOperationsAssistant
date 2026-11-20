@@ -1,6 +1,7 @@
 """Sea-lane geometry: distances, position-along-lane interpolation, projection."""
 import json
 import math
+from collections import deque
 from bisect import bisect_right
 from functools import lru_cache
 from pathlib import Path
@@ -31,6 +32,83 @@ def lanes():
             cum.append(cum[-1] + haversine_nm(*a, *b))
         out[lane_id] = {**lane, "path": path, "cum": cum, "length_nm": cum[-1]}
     return out
+
+
+def register_lane(lane_id, name, origin, destination, path):
+    """Register a runtime-composed lane in the geometry cache."""
+    lane_map = lanes()
+    lane_map[lane_id] = {
+        "name": name,
+        "origin": origin,
+        "destination": destination,
+        "path": [tuple(p) for p in path],
+    }
+    cum = [0.0]
+    for a, b in zip(lane_map[lane_id]["path"], lane_map[lane_id]["path"][1:]):
+        cum.append(cum[-1] + haversine_nm(*a, *b))
+    lane_map[lane_id]["cum"] = cum
+    lane_map[lane_id]["length_nm"] = cum[-1]
+    return lane_map[lane_id]
+
+
+def alternative_lane_paths(origin, destination, limit=3):
+    """Find simple alternate routes through the seeded lane network."""
+    adjacency = {}
+    lane_map = lanes()
+    for lane_id, lane in lane_map.items():
+        if lane_id.startswith("OPT-"):
+            continue
+        a, b = lane["origin"], lane["destination"]
+        adjacency.setdefault(a, []).append((b, lane_id, False))
+        adjacency.setdefault(b, []).append((a, lane_id, True))
+
+    queue = deque([[origin]])
+    paths = []
+    while queue and len(paths) < limit:
+        ports = queue.popleft()
+        current = ports[-1]
+        if current == destination:
+            paths.append(ports)
+            continue
+        for nxt, lane_id, reversed_lane in adjacency.get(current, []):
+            if nxt not in ports:
+                queue.append(ports + [nxt])
+
+    lane_paths = []
+    seen = set()
+    for port_path in paths:
+        lane_ids = []
+        for a, b in zip(port_path, port_path[1:]):
+            matches = [
+                (lane_id, reverse)
+                for lane_id, lane in lane_map.items()
+                if not lane_id.startswith("OPT-")
+                and (
+                    (lane["origin"] == a and lane["destination"] == b)
+                    or (lane["origin"] == b and lane["destination"] == a)
+                )
+                for reverse in [lane["origin"] == b]
+            ]
+            if not matches:
+                break
+            lane_ids.append(matches[0])
+        if len(lane_ids) != len(port_path) - 1:
+            continue
+        key = tuple(lane_id for lane_id, _ in lane_ids)
+        if key in seen:
+            continue
+        seen.add(key)
+
+        combined = []
+        for lane_id, reversed_lane in lane_ids:
+            lane_path = lane_map[lane_id]["path"]
+            if reversed_lane:
+                lane_path = list(reversed(lane_path))
+            for point in lane_path:
+                if not combined or point != combined[-1]:
+                    combined.append(point)
+        lane_paths.append({"lane_ids": list(key), "path": combined})
+    return lane_paths
 
 
 def ports():

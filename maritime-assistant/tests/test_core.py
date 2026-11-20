@@ -3,6 +3,8 @@ import os
 import tempfile
 import time
 
+import pandas as pd
+
 os.environ["MARITIME_DB"] = os.path.join(tempfile.mkdtemp(), "test.db")
 os.environ["LLM_PROVIDER"] = "offline"
 
@@ -55,8 +57,85 @@ def test_route_saving_is_computed_not_hardcoded():
     assert s["fuel_saved_t"] > 0 and s["eur_saved"] == round(s["fuel_saved_t"] * db.FUEL_PRICE_EUR_PER_T, 0)
 
 
+def test_route_optimizer_ranks_candidates_and_is_transparent():
+    ranked = db.optimize_routes("GR-003")
+    assert len(ranked) >= 3
+    assert {"score", "vs_active_fuel_t", "vs_active_hours", "weather"} <= set(ranked.columns)
+    assert ranked.iloc[0]["score"] >= ranked.iloc[-1]["score"]
+
+
+def test_route_optimizer_action_is_queued_not_applied():
+    ranked = db.optimize_routes("GR-003")
+    best = ranked.iloc[0]
+    before = db.get_vessels().set_index("vessel_id").loc["GR-003", "lane_id"]
+    assert db.queue_route_action(
+        "GR-003",
+        segment_id=int(best["segment_id"]) if not pd.isna(best["segment_id"]) else None,
+        lane_id=best["lane_id"] if pd.isna(best["segment_id"]) else None,
+    ) in ("created", "exists")
+    after = db.get_vessels().set_index("vessel_id").loc["GR-003", "lane_id"]
+    assert after == before
+
+
+def test_route_optimization_can_be_repeated_after_decision():
+    pending = db.list_actions("Pending").query("category == 'Route' and vessel_id == 'GR-003'").iloc[0]
+    db.reject_action(int(pending.action_id))
+
+    ranked = db.optimize_routes("GR-003")
+    candidate = ranked[ranked.status != "Active"].iloc[0]
+    result = db.queue_route_action(
+        "GR-003",
+        segment_id=int(candidate["segment_id"]) if not pd.isna(candidate["segment_id"]) else None,
+        lane_id=candidate["lane_id"] if pd.isna(candidate["segment_id"]) else None,
+    )
+    assert result == "created"
+
+
+def test_rerun_compares_against_new_active_route():
+    pending = db.list_actions("Pending").query("category == 'Route' and vessel_id == 'GR-003'").iloc[0]
+    db.approve_action(int(pending.action_id))
+    active_lane = db.get_vessels().set_index("vessel_id").loc["GR-003", "lane_id"]
+
+    rerun = db.optimize_routes("GR-003")
+    active = rerun[rerun.status == "Active"].iloc[0]
+    assert active["lane_id"] == active_lane
+    assert active["vs_active_fuel_t"] == 0
+    assert active["vs_active_hours"] == 0
+
+
+def test_current_route_is_not_queued_as_a_new_optimization():
+    pending = db.list_actions("Pending").query("category == 'Route' and vessel_id == 'GR-003'").iloc[0]
+    db.reject_action(int(pending.action_id))
+    active = db.optimize_routes("GR-003")
+    current = active[active.status == "Active"].iloc[0]
+    assert db.queue_route_action("GR-003", segment_id=int(current["segment_id"])) == "below_threshold"
+
+
+def test_custom_optimized_lane_survives_database_reinitialization():
+    ranked = db.optimize_routes("GR-001")
+    candidate = ranked[ranked.status == "Optimized candidate"].iloc[0]
+    payload = db._route_action_payload(candidate)
+    with db._db() as conn:
+        db.create_action(conn, "GR-001", "Route", "Test optimized lane", "Test", None, payload)
+        action_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+    db.approve_action(action_id)
+    lane_id = candidate["lane_id"]
+    assert lane_id in geo.lanes()
+    geo.lanes().pop(lane_id)
+    db.init_db()
+    assert lane_id in geo.lanes()
+
+
+def test_route_optimizer_is_available_for_any_vessel():
+    for vessel in db.get_table_data("vessels").itertuples():
+        ranked = db.optimize_routes(vessel.vessel_id)
+        assert not ranked.empty
+        assert "score" in ranked.columns
+
+
 def test_approving_route_switches_lane():
-    act = db.list_actions("Pending").query("category == 'Route'").iloc[0]
+    act = db.list_actions("Pending").query("category == 'Route' and vessel_id == 'GR-003'").iloc[0]
     db.approve_action(int(act.action_id))
     assert db.get_vessels().set_index("vessel_id").loc["GR-003", "lane_id"] == "RTM-NYC-SOUTH"
 

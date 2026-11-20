@@ -264,6 +264,21 @@ def _queue_speed(vessel_id):
                                  else "A speed change for this vessel is already waiting in Approvals.")
 
 
+def _queue_route(vessel_id, segment_id=None, lane_id=None):
+    res = db.queue_route_action(
+        vessel_id,
+        segment_id=int(segment_id) if segment_id is not None else None,
+        lane_id=lane_id,
+    )
+    st.session_state["flash"] = (
+        "Optimized route sent to the Approvals page." if res == "created"
+        else "No new route was selected." if res == "none"
+        else "The improvement does not meet the minimum of 5% fuel savings or €10,000 estimated savings."
+        if res == "below_threshold"
+        else "A route change for this vessel is already waiting in Approvals."
+    )
+
+
 def action_card(a, key_prefix):
     """Callbacks run before the page is drawn, so the card disappears in the same pass, with no st.rerun needed."""
     with st.container(border=True):
@@ -368,19 +383,93 @@ if page == "Fleet":
             "weather": st.column_config.TextColumn("Route scenario", help="Seeded route conditions; live 24-hour forecasts are shown in Fleet status."),
         },
     )
-    recommended_routes = ro[ro.status.str.startswith("Recommended")]
-    s = db.route_saving(recommended_routes.iloc[0].vessel_id) if not recommended_routes.empty else None
-    if s:
+    optimization_rows = ro[ro.status != "Superseded"][["vessel_id", "vessel"]].drop_duplicates()
+    if not optimization_rows.empty:
+        vessel_options = {
+            f"{row.vessel_id} - {row.vessel}": row.vessel_id
+            for row in optimization_rows.itertuples()
+        }
+        vessel_label = st.selectbox("Vessel to optimize", list(vessel_options), key="route_optimizer_vessel")
+        vessel_code = vessel_options[vessel_label]
         with st.container(border=True):
-            st.markdown(f"**Weather-aware route recommendation ({s['vessel_id']})**")
-            st.caption(f"{s['active']} → {s['alternative']}. Scenario conditions: {s['weather_active']} versus {s['weather_alt']}.")
-            voyages = st.number_input("Assumption: voyages per year on this route", 20, 600, 150, step=10)
-            a, b, c, d = st.columns(4)
-            a.metric("Fuel saved per voyage", f"{s['fuel_saved_t']} t", f"-{int(s['fuel_saved_pct'])}%", delta_color="inverse")
-            b.metric("CO₂ avoided per voyage", f"{s['co2_saved_t']} t")
-            c.metric("ETA impact", f"{s['extra_h']:+.1f} h", f"{s['extra_nm']:+.0f} nm")
-            d.metric("Saved per year", f"€{s['eur_saved'] * voyages:,.0f}", f"{s['co2_saved_t'] * voyages:,.0f} t CO₂")
-            st.caption(f"Fuel at €{db.FUEL_PRICE_EUR_PER_T:.0f}/t and {db.CO2_T_PER_T_FUEL} t CO₂ per t of VLSFO. Demo assumptions, change them in database.py.")
+            st.markdown(f"**Multi-objective route optimization ({vessel_code})**")
+            st.caption("Ranked by fuel, ETA, seeded route-weather scenarios and CII. Live weather is sampled at current positions, not along full candidate routes.")
+            w1, w2, w3, w4 = st.columns(4)
+            fuel_weight = w1.slider("Fuel", 0, 100, 40, key="route_fuel_weight")
+            eta_weight = w2.slider("ETA", 0, 100, 25, key="route_eta_weight")
+            weather_weight = w3.slider("Weather", 0, 100, 25, key="route_weather_weight")
+            emissions_weight = w4.slider("CII / CO₂", 0, 100, 10, key="route_emissions_weight")
+            weights = (fuel_weight, eta_weight, weather_weight, emissions_weight)
+            active_route = ro[(ro.vessel_id == vessel_code) & (ro.status == "Active")].iloc[0]
+            cache = st.session_state.setdefault("route_optimization_cache", {})
+            snapshot = cache.get(vessel_code)
+            rerun = st.button("Re-optimize against current active route", key=f"rerun_optimizer_{vessel_code}")
+            if (
+                rerun
+                or snapshot is None
+                or snapshot["weights"] != weights
+                or snapshot["active_lane_id"] != active_route.lane_id
+            ):
+                ranked = db.optimize_routes(vessel_code, *weights)
+                snapshot = {
+                    "ranked": ranked,
+                    "weights": weights,
+                    "active_lane_id": active_route.lane_id,
+                    "ran_at": time.strftime("%H:%M:%S"),
+                }
+                cache[vessel_code] = snapshot
+            else:
+                ranked = snapshot["ranked"]
+            st.caption(f"Compared with the current active route. Last run: {snapshot['ran_at']}.")
+            if not ranked.empty:
+                st.dataframe(
+                    ranked[["route", "status", "score", "distance_nm", "hours", "voyage_fuel_t", "voyage_co2_t",
+                            "voyage_cost_eur", "vs_active_fuel_t", "vs_active_hours", "weather", "cii"]],
+                    hide_index=True, use_container_width=True,
+                    column_config={
+                        "route": "Candidate", "status": "Status", "score": st.column_config.NumberColumn("Score", format="%.1f"),
+                        "distance_nm": st.column_config.NumberColumn("Distance", format="%d nm"),
+                        "hours": st.column_config.NumberColumn("ETA", format="%.1f h"),
+                        "voyage_fuel_t": st.column_config.NumberColumn("Fuel", format="%.1f t"),
+                        "voyage_co2_t": st.column_config.NumberColumn("CO₂", format="%.1f t"),
+                        "voyage_cost_eur": st.column_config.NumberColumn("Cost", format="€%d"),
+                        "vs_active_fuel_t": st.column_config.NumberColumn("vs active fuel", format="%+.1f t"),
+                        "vs_active_hours": st.column_config.NumberColumn("vs active ETA", format="%+.1f h"),
+                        "weather": "Weather scenario", "cii": "CII",
+                    },
+                )
+                best = ranked.iloc[0]
+                active = ranked[ranked.status == "Active"].iloc[0]
+                fuel_saved = active["voyage_fuel_t"] - best["voyage_fuel_t"]
+                eur_saved = fuel_saved * db.FUEL_PRICE_EUR_PER_T
+                saving_pct = 100.0 * fuel_saved / max(active["voyage_fuel_t"], 0.001)
+                material_improvement = (
+                    saving_pct >= db.ROUTE_MIN_SAVING_PCT or eur_saved >= db.ROUTE_MIN_SAVING_EUR
+                )
+                if best.status == "Active":
+                    st.info(f"Current route remains the best-ranked option ({best['score']:.1f}/100).")
+                elif material_improvement:
+                    st.success(
+                        f"Recommended: **{best['route']}** ({best['score']:.1f}/100). "
+                        f"{best['vs_active_fuel_t']:+.1f} t fuel and {best['vs_active_hours']:+.1f} h versus the active route."
+                    )
+                else:
+                    st.info("No alternative clears the minimum improvement threshold; keep the current route.")
+                st.caption(
+                    f"Active: {active['route']} — {active['weather']}. "
+                    f"Selected: {best['route']} — {best['weather']}. "
+                    f"Fuel at €{db.FUEL_PRICE_EUR_PER_T:.0f}/t; {db.CO2_T_PER_T_FUEL} t CO₂/t fuel."
+                )
+                if best.status != "Active" and material_improvement:
+                    st.button(
+                        "Send best route to approvals",
+                        key="send_best_route",
+                        type="primary",
+                        use_container_width=True,
+                        on_click=_queue_route,
+                        args=(vessel_code, None if pd.isna(best["segment_id"]) else int(best["segment_id"]),
+                              None if pd.notna(best["segment_id"]) else best["lane_id"]),
+                    )
 
 
     st.subheader("Speed advisor")
